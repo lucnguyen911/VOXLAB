@@ -8418,6 +8418,171 @@ class AudioQualityTest(unittest.TestCase):
         self.assertEqual(iss_sq_clean, [])
         self.assertEqual(budget_clean[0], 4)
 
+    def test_v455_deep_hesitation_onset_vowel_restart_and_straddled_dtw_end(self):
+        from types import SimpleNamespace
+
+        sr = 16000
+        dur = 2.20
+        n_samples = int(sr * dur)
+        t = np.linspace(0, dur, n_samples, endpoint=False, dtype=np.float32)
+
+        def add_voiced(buf: np.ndarray, st: float, en: float, f1: float, amp: float = 0.14):
+            i0, i1 = int(round(st * sr)), int(round(en * sr))
+            seg_t = t[i0:i1] - st
+            sig = np.sin(2 * np.pi * f1 * seg_t) + 0.45 * np.sin(2 * np.pi * (f1 * 3.0) * seg_t)
+            fade = min(int(0.008 * sr), max(1, (i1 - i0) // 4))
+            if fade >= 2:
+                env = np.ones(i1 - i0, dtype=np.float32)
+                env[:fade] = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                env[-fade:] = np.linspace(1.0, 0.0, fade, dtype=np.float32)
+                sig = sig * env
+            buf[i0:i1] += (amp * sig).astype(np.float32)
+
+        def add_sib(buf: np.ndarray, st: float, en: float, amp: float = 0.025):
+            i0, i1 = int(round(st * sr)), int(round(en * sr))
+            seg_t = t[i0:i1] - st
+            buf[i0:i1] += (amp * np.sin(2 * np.pi * 5200.0 * seg_t)).astype(np.float32)
+
+        class MockSliceWhisper:
+            def __init__(self, tokens):
+                self._tokens = tokens
+
+            def transcribe(self, *_args, **_kwargs):
+                words = [
+                    SimpleNamespace(word=wd, start=0.18 + 0.14 * idx, end=0.30 + 0.14 * idx, probability=prob)
+                    for idx, (wd, prob) in enumerate(self._tokens)
+                ]
+                return [SimpleNamespace(words=words)], SimpleNamespace(language="en")
+
+        def make_stuttered_wave(or_amp: float = 0.16) -> np.ndarray:
+            buf = np.zeros(n_samples, dtype=np.float32)
+            add_voiced(buf, 0.16, 0.41, 190.0, amp=or_amp)   # "or"
+            add_voiced(buf, 0.53, 0.68, 210.0, amp=0.11)     # "in"
+            add_voiced(buf, 0.79, 0.89, 250.0, amp=0.15)     # b1: stuttered "ex-"
+            # [0.89 .. 1.12]: ~230-240ms deep hesitation silence
+            add_voiced(buf, 1.12, 1.22, 250.0, amp=0.15)     # b2: restarted "ex-"
+            add_sib(buf, 1.23, 1.33, amp=0.026)              # medial /s/
+            add_voiced(buf, 1.34, 1.465, 340.0, amp=0.14)    # "-cess" (straddled by w_en=1.380)
+            add_voiced(buf, 1.53, 1.62, 200.0, amp=0.11)     # "of"
+            add_voiced(buf, 1.67, 1.88, 210.0, amp=0.10)     # "that."
+            return buf
+
+        asr_straddled = [
+            {"word": " or", "startSec": 0.165, "endSec": 0.41, "probability": 0.6748},
+            {"word": " in", "startSec": 0.54, "endSec": 0.675, "probability": 0.9873},
+            {"word": " excess", "startSec": 0.805, "endSec": 1.38, "probability": 0.9956},
+            {"word": " of", "startSec": 1.38, "endSec": 1.64, "probability": 0.9990},
+            {"word": " that.", "startSec": 1.64, "endSec": 1.905, "probability": 0.9985},
+        ]
+
+        # 1a. Normal peak + straddled w_en + mock isolated garble ('Access.', 0.24)
+        stut_normal = audio_quality.detect_acoustic_stutter(
+            make_stuttered_wave(or_amp=0.16),
+            sr,
+            text="or in excess of that.",
+            asr_words=asr_straddled,
+            language="en",
+            whisper_model=MockSliceWhisper([("Access.", 0.24)]),
+            slice_budget=[4],
+        )
+        self.assertEqual(
+            [(i["code"], i["words"]) for i in stut_normal],
+            [("SUSPECTED_STUTTER", ["excess"])],
+            f"Expected SUSPECTED_STUTTER on 'excess' at normal peak, got {stut_normal}",
+        )
+
+        # 1b. Loud 0.32-peak prefix word (raises speech_thresh=0.064, narrowing dur1/dur2 and widening valley_sec)
+        stut_loud = audio_quality.detect_acoustic_stutter(
+            make_stuttered_wave(or_amp=0.35),
+            sr,
+            text="or in excess of that.",
+            asr_words=asr_straddled,
+            language="en",
+            whisper_model=MockSliceWhisper([("Access.", 0.24)]),
+            slice_budget=[4],
+        )
+        self.assertEqual(
+            [(i["code"], i["words"]) for i in stut_loud],
+            [("SUSPECTED_STUTTER", ["excess"])],
+            f"Expected SUSPECTED_STUTTER on 'excess' under loud-peak threshold, got {stut_loud}",
+        )
+
+        # 2. Cross-boundary where reanchor snapped the 240ms gap onto 'in | excess' (b1 absorbed onto tail of 'in')
+        asr_cross_tail = [
+            {"word": " or", "startSec": 0.165, "endSec": 0.41, "probability": 0.95},
+            {"word": " in", "startSec": 0.53, "endSec": 0.89, "probability": 0.92},
+            {"word": " excess", "startSec": 1.12, "endSec": 1.48, "probability": 0.99},
+            {"word": " of", "startSec": 1.52, "endSec": 1.64, "probability": 0.99},
+            {"word": " that.", "startSec": 1.67, "endSec": 1.90, "probability": 0.99},
+        ]
+        stut_cross = audio_quality.detect_acoustic_stutter(
+            make_stuttered_wave(or_amp=0.16),
+            sr,
+            text="or in excess of that.",
+            asr_words=asr_cross_tail,
+            language="en",
+            whisper_model=MockSliceWhisper([("Access.", 0.24)]),
+            slice_budget=[4],
+        )
+        self.assertEqual(
+            [(i["code"], i["words"]) for i in stut_cross],
+            [("SUSPECTED_STUTTER", ["excess"])],
+            f"Expected cross-boundary SUSPECTED_STUTTER on 'excess', got {stut_cross}",
+        )
+
+        # 3. Negative Guard A: Clean "or in excess of that." (no stuttered 'ex-' burst) -> []
+        wave_clean = np.zeros(n_samples, dtype=np.float32)
+        add_voiced(wave_clean, 0.16, 0.41, 190.0, amp=0.16)
+        add_voiced(wave_clean, 0.53, 0.68, 210.0, amp=0.11)
+        add_voiced(wave_clean, 0.80, 0.92, 250.0, amp=0.15)
+        add_sib(wave_clean, 0.93, 1.03, amp=0.026)
+        add_voiced(wave_clean, 1.04, 1.18, 340.0, amp=0.14)
+        add_voiced(wave_clean, 1.24, 1.34, 200.0, amp=0.11)
+        add_voiced(wave_clean, 1.38, 1.60, 210.0, amp=0.10)
+        asr_clean = [
+            {"word": " or", "startSec": 0.16, "endSec": 0.41, "probability": 0.95},
+            {"word": " in", "startSec": 0.53, "endSec": 0.68, "probability": 0.98},
+            {"word": " excess", "startSec": 0.80, "endSec": 1.18, "probability": 0.99},
+            {"word": " of", "startSec": 1.24, "endSec": 1.34, "probability": 0.99},
+            {"word": " that.", "startSec": 1.38, "endSec": 1.60, "probability": 0.99},
+        ]
+        self.assertEqual(
+            audio_quality.detect_acoustic_stutter(
+                wave_clean, sr, text="or in excess of that.", asr_words=asr_clean, language="en"
+            ),
+            [],
+        )
+
+        # 4. Negative Guard B: Isolated Whisper cleanly confirms 'excess' (prob 0.91 >= 0.72) -> []
+        self.assertEqual(
+            audio_quality.detect_acoustic_stutter(
+                make_stuttered_wave(or_amp=0.16),
+                sr,
+                text="or in excess of that.",
+                asr_words=asr_straddled,
+                language="en",
+                whisper_model=MockSliceWhisper([("excess", 0.91)]),
+                slice_budget=[4],
+            ),
+            [],
+        )
+
+        # 5. Negative Guard C: Voiceless obstruent inside the 240ms valley -> []
+        wave_obs = make_stuttered_wave(or_amp=0.16)
+        add_sib(wave_obs, 0.95, 1.05, amp=0.022)
+        self.assertEqual(
+            audio_quality.detect_acoustic_stutter(
+                wave_obs,
+                sr,
+                text="or in excess of that.",
+                asr_words=asr_straddled,
+                language="en",
+                whisper_model=MockSliceWhisper([("Access.", 0.24)]),
+                slice_budget=[4],
+            ),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

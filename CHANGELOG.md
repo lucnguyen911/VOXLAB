@@ -2,6 +2,13 @@
 
 All notable changes to **VoxLab** are documented in this file.
 
+## [1.0.8] — 2026-12-05
+
+### Fixed & Improved
+- **Nâng cấp Hậu kiểm Vấp Âm Tiết Đầu Kèm Khoảng Khựng Sâu (`Hậu kiểm v4.5.5`)**:
+  - **Bắt lỗi vấp âm tiết đầu hữu thanh kèm khoảng khựng `165–320ms` bị Whisper LM gộp ẩn (`Deep-Hesitation Onset Vowel-Restart`)**: Phát hiện chính xác các nhịp vấp kiểu `"ex- [240ms] excess"` ngay cả khi Whisper gộp thành một từ với độ tin cậy cao (`prob >= 0.99`) hoặc khi bộ tự hiệu chỉnh đẩy âm vấp sang đuôi từ liền trước (`"in ex- | excess"`), đồng thời duy trì ngưỡng năng lượng chuẩn xác cả trong đoạn dài có từ mở đầu âm lượng lớn.
+  - **Khôi phục biên phải DTW cắt ngang âm tiết cuối (`Straddled DTW End Recovery`)**: Tự động mở rộng vùng đếm âm tiết/burst qua biên phải bị lệch trái cắt ngang nguyên âm của âm tiết cuối (khi từ kế tiếp vẫn bảo toàn hạt nhân nguyên âm riêng), ngăn chặn việc hụt đếm burst và vẫn giữ nguyên lớp đối chứng lát cắt cô lập chống báo giả.
+
 ## [1.0.7] — 2026-11-27
 
 ### Fixed & Improved

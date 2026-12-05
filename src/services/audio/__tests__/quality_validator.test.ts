@@ -812,7 +812,7 @@ describe("Audio Quality Validator Tests", () => {
   });
 
   it("V19: detects outdated quality reviews and associates validatorVersion and asrModelId", async () => {
-    assert.equal(QUALITY_VALIDATOR_VERSION, "4.5.4");
+    assert.equal(QUALITY_VALIDATOR_VERSION, "4.5.5");
 
     const chunkNoAudio: ChunkItem = {
       id: "c_v19",
@@ -824,7 +824,7 @@ describe("Audio Quality Validator Tests", () => {
     };
 
     const review = await validateChunkAudioQuality(chunkNoAudio, undefined, undefined, undefined, "large-v3-turbo");
-    assert.equal(review.validatorVersion, "4.5.4");
+    assert.equal(review.validatorVersion, "4.5.5");
     assert.equal(review.asrModelId, "large-v3-turbo");
 
     const chunkWithCurrentReview: ChunkItem = {
@@ -1320,8 +1320,8 @@ describe("Audio Quality Validator Tests", () => {
     assert.equal(isReviewOutdated(v300Chunk, "large-v3-turbo", true), true);
   });
 
-  it("V30: v4.5.4 invalidates v3.1.0 - v4.5.3 reviews, prioritizes warning labels over unverified in mixed chunks, and reports unverified issuesCount", () => {
-    assert.equal(QUALITY_VALIDATOR_VERSION, "4.5.4");
+  it("V30: v4.5.5 invalidates v3.1.0 - v4.5.4 reviews, prioritizes warning labels over unverified in mixed chunks, and reports unverified issuesCount", () => {
+    assert.equal(QUALITY_VALIDATOR_VERSION, "4.5.5");
 
     const v310Chunk: ChunkItem = {
       id: "chunk_v30_old",
@@ -1384,6 +1384,16 @@ describe("Audio Quality Validator Tests", () => {
       },
     };
     assert.equal(isReviewOutdated(v453Chunk, "large-v3-turbo", true), true);
+
+    const v454Chunk: ChunkItem = {
+      ...v310Chunk,
+      id: "chunk_v30_v454",
+      qualityReview: {
+        ...v310Chunk.qualityReview!,
+        validatorVersion: "4.5.4",
+      },
+    };
+    assert.equal(isReviewOutdated(v454Chunk, "large-v3-turbo", true), true);
 
     const mixedWarningChunk: ChunkItem = {
       id: "chunk_v30_mixed",

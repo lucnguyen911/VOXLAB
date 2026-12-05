@@ -10418,6 +10418,34 @@ def detect_acoustic_stutter(
                             and min_gap_rms <= 0.16 * min_burst_peak
                             and 0.085 <= valley_sec <= 0.165
                         )
+                        w1_voiced_bursts = sum(
+                            1
+                            for b_cand in bursts
+                            if (w1_st - 0.02) <= ((b_cand["start_sec"] + b_cand["end_sec"]) / 2.0) <= (w1_en + 0.02)
+                            and float(b_cand.get("mean_zcr", 0.0)) < 0.22
+                        )
+                        w2_st = float(asr_words[w_idx2].get("startSec", 0.0))
+                        w1_has_punct_after = str(asr_words[w_idx1].get("word", "")).rstrip().endswith((",", ".", "!", "?", ";", ":"))
+                        has_cross_tail_onset_twin = (
+                            not has_voiceless_obstruent_in_valley
+                            and not w1_has_punct_after
+                            and len(word2_clean) >= 4
+                            and word2_clean not in (EN_MINOR_STOPWORDS | _STUTTER_STEP3_EXEMPT_FUNCTION_WORDS)
+                            and not re.search(r"\d", word2_clean)
+                            and abs(float(b2["start_sec"]) - w2_st) <= 0.08
+                            and float(b1["start_sec"]) >= (w1_st + 0.08)
+                            and w1_voiced_bursts >= _estimate_expected_syllables(word1_clean) + 1
+                            and float(b1.get("mean_zcr", 0.0)) < 0.12
+                            and float(b2.get("mean_zcr", 0.0)) < 0.12
+                            and 0.065 <= dur1 <= 0.22
+                            and 0.065 <= dur2 <= 0.26
+                            and abs(dur1 - dur2) <= 0.040
+                            and (min_burst_peak / max_burst_peak) >= 0.75
+                            and cos_sim >= 0.97
+                            and formant_sim >= 0.92
+                            and min_gap_rms <= min(0.012, max(0.004, 0.08 * min_burst_peak))
+                            and 0.085 <= valley_sec <= 0.320
+                        )
                         cand_stutter_word = word1_clean if p1 <= p2 else word2_clean
                         both_matched_cleanly = (
                             bool(equal_asr_indices)
@@ -10428,6 +10456,27 @@ def detect_acoustic_stutter(
                         if has_cross_onset_vowel_restart:
                             is_verified_stutter = True
                             stutter_word = word1_clean
+                        elif has_cross_tail_onset_twin:
+                            if (
+                                equal_asr_indices
+                                and w_idx2 in equal_asr_indices
+                                and p2 >= 0.85
+                                and whisper_model is not None
+                            ):
+                                if _isolated_slice_clears_stutter(
+                                    max(0.0, float(b1["start_sec"]) - 0.04),
+                                    min(mono.size / float(sample_rate), w2_en + 0.04),
+                                    [word2_clean],
+                                    f"acoustic_stutter_verify:{word2_clean}",
+                                    left_neighbor=word1_clean,
+                                    right_neighbor=(
+                                        asr_words_clean[w_idx2 + 1] if (w_idx2 + 1) < len(asr_words_clean) else ""
+                                    ),
+                                    min_clear_prob=0.72,
+                                ):
+                                    continue
+                            is_verified_stutter = True
+                            stutter_word = word2_clean
                         elif (
                             min(p1, p2) < 0.72
                             and not both_matched_cleanly
@@ -10477,12 +10526,38 @@ def detect_acoustic_stutter(
                         w_dur = w_en - w_st
                         w_prob = float(asr_words[w_idx1].get("probability", 1.0))
                         expected_syl = _estimate_expected_syllables(word_clean)
+                        w_en_eff = w_en
+                        if (w_idx1 + 1) < len(asr_words):
+                            next_w_obj_i = asr_words[w_idx1 + 1]
+                            next_w_st_i = float(next_w_obj_i.get("startSec", w_en))
+                            next_w_en_i = float(next_w_obj_i.get("endSec", w_en))
+                            if next_w_st_i <= (w_en + 0.02) and next_w_en_i > (w_en + 0.08):
+                                for b_cand in bursts:
+                                    if (
+                                        float(b_cand.get("mean_zcr", 0.0)) < 0.22
+                                        and float(b_cand["start_sec"]) >= float(b2["end_sec"])
+                                        and float(b_cand["start_sec"]) <= (w_en - 0.015)
+                                        and float(b_cand["end_sec"]) >= (w_en + 0.015)
+                                        and float(b_cand["end_sec"]) <= (next_w_en_i - 0.07)
+                                    ):
+                                        nf0 = max(0, int(round(float(b_cand["end_sec"]) * sample_rate / hop_len)))
+                                        nf1 = min(num_frames, int(round(next_w_en_i * sample_rate / hop_len)))
+                                        if nf1 > nf0:
+                                            v_after = int(
+                                                np.sum(
+                                                    (rms_frames[nf0:nf1] >= max(0.020, 0.25 * float(b_cand["peak_rms"])))
+                                                    & (zcr_frames[nf0:nf1] < 0.22)
+                                                )
+                                            )
+                                            if v_after >= 3:
+                                                w_en_eff = max(w_en_eff, float(b_cand["end_sec"]))
                         word_voiced_bursts = [
                             b_cand for b_cand in bursts
-                            if (w_st - 0.02) <= ((b_cand["start_sec"] + b_cand["end_sec"]) / 2.0) <= (w_en + 0.02)
+                            if (w_st - 0.02) <= ((b_cand["start_sec"] + b_cand["end_sec"]) / 2.0) <= (w_en_eff + 0.02)
                             and float(b_cand.get("mean_zcr", 0.0)) < 0.22
                         ]
-                        word_nuclei = _count_vowel_nuclei_in_span(mono, sample_rate, w_st, w_en)
+                        word_nuclei = _count_vowel_nuclei_in_span(mono, sample_rate, w_st, w_en_eff)
+                        w_dur_eff = max(w_dur, w_en_eff - w_st)
                         has_excess_syllables = (
                             len(word_voiced_bursts) >= 3
                             and max(len(word_voiced_bursts), word_nuclei) >= expected_syl + 1
@@ -10530,9 +10605,30 @@ def detect_acoustic_stutter(
                             and formant_sim >= 0.80
                             and min_gap_rms <= 0.16 * min_burst_peak
                             and 0.085 <= valley_sec <= 0.165
-                            and w_dur >= (0.18 * expected_syl + 0.12)
+                            and w_dur_eff >= (0.18 * expected_syl + 0.12)
                         )
-                        if has_onset_vowel_restart or (
+                        has_deep_hesitation_onset_restart = (
+                            not has_voiceless_obstruent_in_valley
+                            and not is_cross_word_stop_closure
+                            and (float(b1["start_sec"]) - w_st) <= 0.10
+                            and w_preceding_voiced_bursts == 0
+                            and len(word_clean) >= 4
+                            and word_clean not in (EN_MINOR_STOPWORDS | _STUTTER_STEP3_EXEMPT_FUNCTION_WORDS)
+                            and max(len(word_voiced_bursts), word_nuclei) >= expected_syl + 1
+                            and float(b1.get("mean_zcr", 0.0)) < 0.12
+                            and float(b2.get("mean_zcr", 0.0)) < 0.12
+                            and 0.065 <= dur1 <= 0.22
+                            and 0.065 <= dur2 <= 0.26
+                            and abs(dur1 - dur2) <= 0.040
+                            and (min_burst_peak / max_burst_peak) >= 0.75
+                            and cos_sim >= 0.97
+                            and formant_sim >= 0.92
+                            and min_gap_rms <= min(0.012, max(0.004, 0.08 * min_burst_peak))
+                            and 0.165 < valley_sec <= 0.320
+                            and w_dur_eff >= (0.18 * expected_syl + 0.12)
+                        )
+                        is_onset_restart = has_onset_vowel_restart or has_deep_hesitation_onset_restart
+                        if is_onset_restart or (
                             float(b1.get("mean_zcr", 0.0)) < 0.22
                             and float(b2.get("mean_zcr", 0.0)) < 0.22
                             and cos_sim >= 0.91
@@ -10544,7 +10640,7 @@ def detect_acoustic_stutter(
                                 # already require near-identical bursts and low ASR confidence
                                 or (has_clone_prefix_stutter and 0.015 <= valley_sec <= 0.20)
                             )
-                            and w_dur >= (0.18 * expected_syl + 0.12)
+                            and w_dur_eff >= (0.18 * expected_syl + 0.12)
                         ):
                             if (
                                 equal_asr_indices
@@ -10567,10 +10663,17 @@ def detect_acoustic_stutter(
                                 f_l1 = min(num_frames, max(f_l0 + 1, int(round(l_hi * sample_rate / hop_len)) + 1))
                                 l_val_idx = f_l0 + int(np.argmin(rms_frames[f_l0:f_l1]))
                                 slice_t0 = max(l_lo, l_val_idx * hop_len / float(sample_rate))
-                                r_lo = max(slice_t0 + 0.14, w_en - 0.02)
+                                r_en_ref = max(w_en, w_en_eff)
+                                r_lo = max(slice_t0 + 0.14, r_en_ref - 0.02)
                                 r_hi = max(
                                     r_lo,
-                                    min(total_sec, (next_bound + 0.01) if w_en <= next_bound else (w_en + 0.03)),
+                                    min(
+                                        total_sec,
+                                        max(
+                                            (next_bound + 0.01) if w_en <= next_bound else (w_en + 0.03),
+                                            w_en_eff + 0.04,
+                                        ),
+                                    ),
                                 )
                                 f_r0 = max(0, min(num_frames - 1, int(round(r_lo * sample_rate / hop_len))))
                                 f_r1 = min(num_frames, max(f_r0 + 1, int(round(r_hi * sample_rate / hop_len)) + 1))
@@ -10585,7 +10688,7 @@ def detect_acoustic_stutter(
                                     right_neighbor=(
                                         asr_words_clean[w_idx1 + 1] if (w_idx1 + 1) < len(asr_words_clean) else ""
                                     ),
-                                    min_clear_prob=0.72 if has_onset_vowel_restart else 0.60,
+                                    min_clear_prob=0.72 if is_onset_restart else 0.60,
                                 ):
                                     cleared_intra_word_indices.add(w_idx1)
                                     continue
