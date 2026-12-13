@@ -1207,7 +1207,10 @@ LEXICAL_FINITE_VERBS: set[str] = {
     "weighs", "separates", "hits", "cuts", "shrinks", "slashes", "eliminates", "reduces",
     "takes", "burns", "releases", "uses", "achieves", "delivers", "requires", "brings",
     "sits", "stands", "pops", "slams", "sucks", "sprays", "makes", "means", "works",
-    "jumps", "meant", "forced", "came", "cost", "costs", "grew", "tore", "began", "saw",
+    "jumps", "meant", "forced", "came", "cost", "costs", "grew", "tore", "tear", "tears", "torn",
+    "pull", "pulls", "pulled", "push", "pushes", "pushed", "dig", "digs", "lift", "lifts", "lifted",
+    "clean", "cleans", "cleaned", "clear", "clears", "cleared",
+    "began", "saw",
     "poured", "asked", "developed", "confirmed", "revealed", "launched", "equals", "vibrate",
     "spend", "spends", "spent", "builds", "build", "built", "found", "made", "used", "called", "named", "designed",
     "produces", "produce", "produced", "generates", "generate", "generated", "runs", "ran",
@@ -1555,6 +1558,13 @@ def is_prosodic_phrase_boundary(
         )
         or _is_contextual_invariant_finite_verb(
             source_words_clean, src_idx2, c1, c2, is_subject_np=is_subject_np
+        )
+        or (
+            is_subject_np
+            and constituent_len >= 4
+            and len(c2) >= 5
+            and c2.endswith("ed")
+            and next_c in (DET_AND_POSSESSIVE_SET | _PREPOSITION_OPENERS)
         )
     ):
         if src_idx1 is None or not is_subject_np:
@@ -4326,8 +4336,8 @@ EN_PHRASE_HEAD_WORDS = frozenset({
     # auxiliaries / modals / copulas
     "will", "would", "can", "could", "should", "shall", "may", "might", "must",
     "is", "are", "was", "were", "be", "been", "being", "am", "has", "have", "had", "does", "did",
-    # negation and coordinators (a pause belongs before 'and', never right after it)
-    "not", "and", "or",
+    # negation and coordinators (a pause belongs before 'and'/'so', never right after them)
+    "not", "and", "or", "so",
 })
 _EN_NP_PP_HEAD_WORDS = frozenset({
     "the", "a", "an", "my", "your", "our", "their", "its", "his", "her", "this", "these", "those",
@@ -4375,6 +4385,8 @@ NUMERIC_SCOPE_WORDS = frozenset(ALL_NUMBER_WORDS_SET | {
 })
 # Minimum contiguous silence (at speed 1.0) that counts as a break inside a word group.
 PHRASE_PAUSE_MIN_SEC = 0.30
+# Universal ceiling for any unpunctuated mid-clause dead silence (at speed 1.0) outside multi-word numbers.
+UNPUNCTUATED_PAUSE_CEILING_SEC = 0.435
 # Inseparable intensifier / quantifier collocations where a >= 0.17s dead glottal cut breaks prosodic rhythm.
 _FUSED_INTENSIFIER_COLLOCATIONS = frozenset({
     ("every", "single"),
@@ -5396,19 +5408,23 @@ def detect_phrase_internal_pauses(
             continue
         if has_punctuation_boundary(delimiters[i + 1], source_words[i + 1]):
             continue
+        if left_is_num and right_is_num:
+            continue
+
         is_quant_obj_prep_pair = (
             (left_is_num or _is_numeric_scope_word(left))
             and (not right_is_num)
             and _is_unpunctuated_quant_object_prep_split(source_words, src_clean, delimiters, left_span_start, i)
         )
-        if not is_quant_obj_prep_pair and right in PHRASE_OPENER_WORDS:
-            continue
-        if _is_focus_adjunct_opener(source_words, src_clean, delimiters, i + 1):
-            continue
-        if left not in PHRASE_HEAD_WORDS and not is_quant_obj_prep_pair and _is_pp_intensifier_opener(
-            source_words, src_clean, delimiters, i + 1
-        ):
-            continue
+        blocked_by_opener = (
+            (not is_quant_obj_prep_pair and right in PHRASE_OPENER_WORDS)
+            or _is_focus_adjunct_opener(source_words, src_clean, delimiters, i + 1)
+            or (
+                left not in PHRASE_HEAD_WORDS
+                and not is_quant_obj_prep_pair
+                and _is_pp_intensifier_opener(source_words, src_clean, delimiters, i + 1)
+            )
+        )
         is_pct_head_pair = (not is_quant_obj_prep_pair) and (not right_is_num) and _is_attributive_percent_head_noun_pair(
             source_words, src_clean, delimiters, left_span_start, i
         )
@@ -5426,14 +5442,13 @@ def detect_phrase_internal_pauses(
             and (not right_is_num)
             and _is_small_quantifier_noun_pair(source_words, src_clean, delimiters, left_span_start, i)
         )
-        if (
+        blocked_by_numeric = (
             not is_quant_obj_prep_pair
             and not is_pct_head_pair
             and not is_pre_num_mod_pair
             and not is_small_quant_noun_pair
             and (left_is_num or right_is_num or _is_numeric_scope_word(left) or _is_numeric_scope_word(right))
-        ):
-            continue
+        )
         is_head_pair = (
             not is_quant_obj_prep_pair
             and not is_pct_head_pair
@@ -5531,7 +5546,7 @@ def detect_phrase_internal_pauses(
             ):
                 is_tight_cohesion_pair = True
                 tight_cohesion_tag = tc_kind
-        if not (
+        matched_any_cat = (
             is_quant_obj_prep_pair
             or is_pct_head_pair
             or is_pre_num_mod_pair
@@ -5543,9 +5558,15 @@ def detect_phrase_internal_pauses(
             or is_post_comma_subj_split
             or is_embedded_subj_split
             or is_tight_cohesion_pair
-        ):
-            continue
-        if not (
+        )
+        is_natural_ppb = (
+            not blocked_by_opener
+            and not blocked_by_numeric
+            and is_prosodic_phrase_boundary(
+                source_words, src_clean, i, i + 1, source_words[i], source_words[i + 1], delimiters=delimiters
+            )
+        )
+        blocked_by_prosodic = matched_any_cat and not (
             is_head_pair
             or is_pct_head_pair
             or is_pre_num_mod_pair
@@ -5554,10 +5575,13 @@ def detect_phrase_internal_pauses(
             or is_verb_approx_obj_pair
             or is_post_comma_subj_split
             or is_tight_cohesion_pair
-        ) and is_prosodic_phrase_boundary(
-            source_words, src_clean, i, i + 1, source_words[i], source_words[i + 1], delimiters=delimiters
-        ):
-            continue
+        ) and is_natural_ppb
+        use_ceiling_fallback = (
+            blocked_by_opener
+            or blocked_by_numeric
+            or not matched_any_cat
+            or blocked_by_prosodic
+        )
         w1, w2 = asr_words[j], asr_words[j + 1]
         p1 = float(w1.get("probability", 1.0))
         p2 = float(w2.get("probability", 1.0))
@@ -5583,52 +5607,60 @@ def detect_phrase_internal_pauses(
         silence, gap_s, gap_e = _boundary_silence_interval(
             audio_data, sample_rate, s1, e1, s2, e2, silence_rms_threshold=sil_thresh
         )
-        is_fused_intensifier_pair = (left, right) in _FUSED_INTENSIFIER_COLLOCATIONS
-        pair_threshold = threshold
-        if (
-            left in ("or", "and", "yet", "but")
-            and right in ("roughly", "nearly", "approximately", "almost", "about", "around", "even", "simply", "merely", "maybe", "perhaps")
-            and (has_punctuation_boundary(delimiters[i], source_words[i]) or i >= 4)
-        ):
-            pair_threshold = max(threshold, 0.52 / eff_speed)
-        elif embedded_subj_span is not None and (
-            len(embedded_subj_span) >= 4
-            or sum(_estimate_expected_syllables(t) for t in embedded_subj_span) >= 9
-        ):
-            pair_threshold = max(threshold, 0.45 / eff_speed)
-        elif is_quant_obj_prep_pair:
-            pair_threshold = max(threshold, 0.50 / eff_speed)
-        elif is_post_comma_subj_split or is_verb_approx_obj_pair:
-            pair_threshold = max(threshold, 0.34 / eff_speed)
-        elif is_fused_intensifier_pair and gap_e > gap_s:
-            gs0 = max(0, int(round(gap_s * sample_rate)))
-            ge1 = min(audio_data.size, int(round(gap_e * sample_rate)))
-            f20 = max(1, int(round(0.020 * sample_rate)))
-            h10 = max(1, int(round(0.010 * sample_rate)))
-            if ge1 - gs0 >= f20:
-                g_frames = np.lib.stride_tricks.sliding_window_view(audio_data[gs0:ge1], f20)[::h10]
-                gap_min_rms = float(np.min(np.sqrt(np.mean(np.square(g_frames, dtype=np.float32), axis=1))))
+        is_fused_intensifier_pair = (not use_ceiling_fallback) and ((left, right) in _FUSED_INTENSIFIER_COLLOCATIONS)
+        if use_ceiling_fallback:
+            if is_natural_ppb:
+                pair_threshold = max(0.50, 0.51 / eff_speed)
             else:
-                gap_min_rms = (
-                    float(np.sqrt(np.mean(np.square(audio_data[gs0:ge1], dtype=np.float32))))
-                    if ge1 > gs0
-                    else 1.0
+                pair_threshold = max(0.42, UNPUNCTUATED_PAUSE_CEILING_SEC / eff_speed)
+        else:
+            pair_threshold = threshold
+            if (
+                left in ("or", "and", "yet", "but")
+                and right in ("roughly", "nearly", "approximately", "almost", "about", "around", "even", "simply", "merely", "maybe", "perhaps")
+                and (has_punctuation_boundary(delimiters[i], source_words[i]) or i >= 4)
+            ):
+                pair_threshold = max(threshold, 0.52 / eff_speed)
+            elif embedded_subj_span is not None and (
+                len(embedded_subj_span) >= 4
+                or sum(_estimate_expected_syllables(t) for t in embedded_subj_span) >= 9
+            ):
+                pair_threshold = max(threshold, 0.45 / eff_speed)
+            elif is_quant_obj_prep_pair:
+                pair_threshold = max(threshold, 0.50 / eff_speed)
+            elif is_post_comma_subj_split or is_verb_approx_obj_pair:
+                pair_threshold = max(threshold, 0.34 / eff_speed)
+            elif is_fused_intensifier_pair and gap_e > gap_s:
+                gs0 = max(0, int(round(gap_s * sample_rate)))
+                ge1 = min(audio_data.size, int(round(gap_e * sample_rate)))
+                f20 = max(1, int(round(0.020 * sample_rate)))
+                h10 = max(1, int(round(0.010 * sample_rate)))
+                if ge1 - gs0 >= f20:
+                    g_frames = np.lib.stride_tricks.sliding_window_view(audio_data[gs0:ge1], f20)[::h10]
+                    gap_min_rms = float(np.min(np.sqrt(np.mean(np.square(g_frames, dtype=np.float32), axis=1))))
+                else:
+                    gap_min_rms = (
+                        float(np.sqrt(np.mean(np.square(audio_data[gs0:ge1], dtype=np.float32))))
+                        if ge1 > gs0
+                        else 1.0
+                    )
+                if gap_min_rms <= max(0.0035, sil_thresh * 0.30):
+                    pair_threshold = max(0.160, min(pair_threshold, 0.168 / eff_speed))
+            if (
+                silence < pair_threshold
+                and silence >= 0.18
+                and left.endswith(_STOP_CODA_SUFFIXES)
+            ):
+                silence, gap_s, gap_e = _measure_stop_release_bridged_silence(
+                    audio_data, sample_rate, s1, e1, s2, e2, silence, gap_s, gap_e
                 )
-            if gap_min_rms <= max(0.0035, sil_thresh * 0.30):
-                pair_threshold = max(0.160, min(pair_threshold, 0.168 / eff_speed))
-        if (
-            silence < pair_threshold
-            and silence >= 0.18
-            and left.endswith(_STOP_CODA_SUFFIXES)
-        ):
-            silence, gap_s, gap_e = _measure_stop_release_bridged_silence(
-                audio_data, sample_rate, s1, e1, s2, e2, silence, gap_s, gap_e
-            )
         if silence < pair_threshold:
             continue
         raw_left = source_words[i].strip(" ,.;:!?\"'()")
         raw_right = source_words[i + 1].strip(" ,.;:!?\"'()")
-        if is_fused_intensifier_pair and pair_threshold < threshold:
+        if use_ceiling_fallback:
+            head_tag = "unpunctuated_long_pause"
+        elif is_fused_intensifier_pair and pair_threshold < threshold:
             head_tag = f"fused_intensifier:{left}+{right}"
         elif is_quant_obj_prep_pair:
             head_tag = f"quant_obj_prep:{left}+{right}"
@@ -5974,11 +6006,12 @@ def detect_broken_word_pauses(
 
             mode, dur, gs, ge = cand_gaps[0]
             if mode == "C":
-                pre_t0_c = (
-                    float(asr_words[j0 - 1].get("startSec", t_s0))
-                    if j0 > 0 and (t_s0 - float(asr_words[j0 - 1].get("endSec", 0.0))) < 0.12
-                    else t_s0
-                )
+                cur_pre_dur_c = gs - t_s0
+                prev_end_c = float(asr_words[j0 - 1].get("endSec", 0.0)) if j0 > 0 else 0.0
+                if j0 > 0 and ((t_s0 - prev_end_c) < 0.22 or cur_pre_dur_c < (0.16 * syl1) / eff_speed):
+                    pre_t0_c = max(0.0, max(gs - 1.0, float(asr_words[j0 - 1].get("startSec", t_s0))))
+                else:
+                    pre_t0_c = t_s0
                 post_t1_c = min(total_dur, max(ne + 0.08, ge + 0.65))
                 if slice_budget is not None:
                     if slice_budget[0] <= 0:
@@ -6012,6 +6045,66 @@ def detect_broken_word_pauses(
                 post_items_c = [w for w in (post_sl_c or []) if clean_word(str(w.get("word", "")))]
                 if not post_items_c:
                     continue
+                post_raw_c = [str(x.get("word", "")).strip() for x in post_items_c]
+                post_first_prob_c = float(post_items_c[0].get("probability", 0.0))
+
+                # Catch Whisper-smoothed phrase/word repetitions across the gap ('is no longer | no longer a')
+                # before classifying the break as intra_word.
+                pre_clean_c = [clean_word(x) for x in pre_w_c if clean_word(x)]
+                post_clean_c = [clean_word(x) for x in post_raw_c if clean_word(x)]
+                rep_detected_c: tuple[int, list[str], str] | None = None
+                for rep_k in (3, 2, 1):
+                    if len(pre_clean_c) < rep_k or len(post_clean_c) < rep_k:
+                        continue
+                    tail_pre = pre_clean_c[-rep_k:]
+                    head_post = post_clean_c[:rep_k]
+                    if not all(are_words_equivalent(tail_pre[m], head_post[m]) for m in range(rep_k)):
+                        continue
+                    min_p_rep = 0.30 if rep_k >= 2 else 0.35
+                    if post_first_prob_c < min_p_rep:
+                        continue
+                    if not any(len(tok) >= 3 for tok in head_post):
+                        continue
+                    if rep_k == 1 and len(tail_pre[0]) < 3 and tail_pre[0] != first_w:
+                        continue
+                    # Guard against intentional script repetitions
+                    win_s = max(0, s_cur.orig_start - rep_k - 1)
+                    win_e = min(len(src_clean), s_cur.orig_end + rep_k + 2)
+                    src_win = src_clean[win_s:win_e]
+                    is_intentional_rep = False
+                    for wi in range(0, len(src_win) - 2 * rep_k + 1):
+                        if (
+                            src_win[wi : wi + rep_k] == head_post
+                            and src_win[wi + rep_k : wi + 2 * rep_k] == head_post
+                        ):
+                            is_intentional_rep = True
+                            break
+                    if is_intentional_rep:
+                        continue
+                    rep_disp = " ".join(
+                        w.strip(" ,.;:!?\"'()") for w in post_raw_c[:rep_k]
+                    ).strip() or " ".join(head_post)
+                    rep_detected_c = (rep_k, head_post, rep_disp)
+                    break
+
+                if rep_detected_c is not None:
+                    rep_k_c, rep_words_c, rep_phrase_c = rep_detected_c
+                    issues.append({
+                        "severity": "warning",
+                        "code": "REPEATED_WORD",
+                        "message": (
+                            f'Phát hiện lặp {"cụm từ" if rep_k_c >= 2 else "từ"} "{rep_phrase_c}" (cách nhau {dur:.2f}s) '
+                            f"— khoảng {format_timestamp(gs)}. Vui lòng nghe lại."
+                        ),
+                        "words": rep_words_c,
+                        "timeRange": [round(gs, 3), round(max(gs, ge), 3)],
+                        "evidence": (
+                            f"smoothed_gap_repeat={rep_phrase_c!r} gap={dur:.3f}s "
+                            f"pre={pre_w_c} post={post_raw_c} post_p0={post_first_prob_c:.2f}"
+                        ),
+                    })
+                    continue
+
                 pre_completed_cleanly = any(
                     _slice_matches_target_words(
                         [str(it.get("word", "")).strip()], [source_words[s_cur.orig_start]], eff_lang
@@ -6019,9 +6112,7 @@ def detect_broken_word_pauses(
                     and float(it.get("probability", 0.0)) >= 0.25
                     for it in (pre_sl_c or [])[-2:]
                 )
-                post_raw_c = [str(x.get("word", "")).strip() for x in post_items_c]
                 post_first_w_c = post_raw_c[0]
-                post_first_prob_c = float(post_items_c[0].get("probability", 0.0))
                 post_0_slice_dur = max(
                     next_post_dur,
                     float(post_items_c[0].get("endSec", ne)) - float(post_items_c[0].get("startSec", ge)),
@@ -7209,6 +7300,143 @@ def detect_skipped_clause_pauses(
             "timeRange": [round(e1, 3), round(max(e1, s2), 3)],
             "pauseContext": "skipped_comma",
             "evidence": f"punct='{mark}' silence={punct_sil * 1000:.0f}ms left_len={left_len} right_len={right_len}",
+        })
+    return issues
+
+
+def detect_excessive_sentence_breath_pauses(
+    text: str,
+    asr_words: list[dict[str, Any]],
+    audio_data: np.ndarray | None,
+    sample_rate: int,
+    speed: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Flags excessively long inter-sentence gaps (>= 0.95s with interior audible breath >= 80ms,
+    or >= 1.25s dead gap) within a single synthesized chunk while leaving normal <= 1.20s clean pauses untouched.
+    """
+    if audio_data is None or audio_data.size == 0 or sample_rate <= 0 or not text or not asr_words:
+        return []
+    mono = np.ascontiguousarray(audio_data, dtype=np.float32)
+    if mono.ndim > 1:
+        mono = mono.mean(axis=1)
+
+    source_words, delimiters = tokenize_text_with_delimiters(text)
+    if len(source_words) < 2:
+        return []
+    src_clean = [clean_word(w) for w in source_words]
+    asr_raw = [str(w.get("word", "")) for w in asr_words]
+    asr_clean = [clean_word(w) for w in asr_raw]
+    eff_lang = resolve_script_language(text, None)
+    eff_speed = max(0.5, float(speed or 1.0))
+
+    src_spans = _collapse_multiplied_letter_spans(
+        collapse_number_tokens(source_words, eff_lang, delimiters=delimiters),
+        source_words,
+        delimiters=delimiters,
+        counterpart_clean=set(asr_clean),
+    )
+    asr_spans = _collapse_multiplied_letter_spans(
+        collapse_number_tokens(asr_raw, eff_lang),
+        asr_raw,
+        counterpart_clean=set(src_clean),
+    )
+    src_boundary_to_asr: dict[int, int] = {}
+    matcher = difflib.SequenceMatcher(
+        None, [s.canonical for s in src_spans], [a.canonical for a in asr_spans], autojunk=False
+    )
+    for block in matcher.get_matching_blocks():
+        for off in range(block.size):
+            s_cur = src_spans[block.a + off]
+            a_cur = asr_spans[block.b + off]
+            if off + 1 < block.size:
+                s_right = src_spans[block.a + off + 1]
+                a_right = asr_spans[block.b + off + 1]
+                i_b = s_cur.orig_end - 1
+                j_b = a_cur.orig_end - 1
+                if s_right.orig_start == i_b + 1 and a_right.orig_start == j_b + 1:
+                    src_boundary_to_asr[i_b] = j_b
+
+    min_breath_gap = max(0.92, 0.95 / eff_speed)
+    min_dead_gap = max(1.22, 1.25 / eff_speed)
+    f20 = max(1, int(round(0.020 * sample_rate)))
+    h10 = max(1, int(round(0.010 * sample_rate)))
+    issues: list[dict[str, Any]] = []
+
+    for i in range(len(source_words) - 1):
+        punct = delimiters[i + 1]
+        if not re.search(r"[.!?…。？！]", punct):
+            continue
+        j = src_boundary_to_asr.get(i)
+        if j is None or (j + 1) >= len(asr_words):
+            continue
+        w1, w2 = asr_words[j], asr_words[j + 1]
+        e1 = float(w1.get("endSec", 0.0))
+        s2 = float(w2.get("startSec", 0.0))
+        raw_gap = s2 - e1
+        if raw_gap < min_breath_gap:
+            continue
+
+        # Trim trailing speech tail / leading speech onset slightly to measure true gap
+        gs = max(0.0, e1)
+        ge = min(mono.size / float(sample_rate), s2)
+        gap_dur = ge - gs
+        if gap_dur < min_breath_gap:
+            continue
+
+        s0 = max(0, int(round((gs + 0.16) * sample_rate)))
+        s1 = min(mono.size, int(round((ge - 0.16) * sample_rate)))
+        has_breath_burst = False
+        breath_peak_rms = 0.0
+        if s1 - s0 >= f20 * 8:
+            frames = np.lib.stride_tricks.sliding_window_view(mono[s0:s1], f20)[::h10]
+            f_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1))
+            min_interior_rms = float(np.min(f_rms))
+            # Check for contiguous >= 80ms breath/inhale burst (rms >= 0.0038) flanked by deeper silence
+            cur_run = 0
+            best_run = 0
+            run_peak = 0.0
+            best_peak = 0.0
+            for rv in f_rms:
+                if float(rv) >= 0.0038:
+                    cur_run += 1
+                    run_peak = max(run_peak, float(rv))
+                    if cur_run > best_run:
+                        best_run = cur_run
+                        best_peak = run_peak
+                else:
+                    cur_run = 0
+                    run_peak = 0.0
+            if best_run >= 8 and min_interior_rms < 0.0025:
+                has_breath_burst = True
+                breath_peak_rms = best_peak
+
+        if not has_breath_burst and gap_dur < min_dead_gap:
+            continue
+
+        raw_left = source_words[i].strip(" ,.;:!?\"'()") or src_clean[i]
+        raw_right = source_words[i + 1].strip(" ,.;:!?\"'()") or src_clean[i + 1]
+        ts = format_timestamp(gs)
+        if has_breath_burst:
+            msg = (
+                f'Khoảng nghỉ giữa câu quá dài kèm tiếng hít thở ({gap_dur:.2f}s) '
+                f'giữa "{raw_left}" và "{raw_right}" — khoảng {ts}. Vui lòng nghe lại.'
+            )
+        else:
+            msg = (
+                f'Khoảng nghỉ giữa câu quá dài ({gap_dur:.2f}s) '
+                f'giữa "{raw_left}" và "{raw_right}" — khoảng {ts}. Vui lòng nghe lại.'
+            )
+        issues.append({
+            "severity": "warning",
+            "code": "ABNORMAL_PAUSE",
+            "message": msg,
+            "words": [src_clean[i], src_clean[i + 1]],
+            "timeRange": [round(gs, 3), round(ge, 3)],
+            "pauseContext": "sentence_breath_pause",
+            "evidence": (
+                f"sentence_gap={gap_dur:.3f}s breath={has_breath_burst} "
+                f"breath_rms={breath_peak_rms:.4f}"
+            ),
         })
     return issues
 
@@ -10692,6 +10920,48 @@ def detect_acoustic_stutter(
                                 ):
                                     cleared_intra_word_indices.add(w_idx1)
                                     continue
+                                if (
+                                    has_onset_vowel_restart
+                                    and not has_deep_hesitation_onset_restart
+                                    and w_prob >= 0.98
+                                    and (slice_budget is None or slice_budget[0] > 0)
+                                ):
+                                    pair_cleared = False
+                                    if w_idx1 > 0 and (w_st - prev_bound) <= 0.10 and asr_words_clean[w_idx1 - 1]:
+                                        prev_st_p = float(asr_words[w_idx1 - 1].get("startSec", slice_t0))
+                                        if _isolated_slice_clears_stutter(
+                                            max(0.0, prev_st_p - 0.03),
+                                            slice_t1,
+                                            [asr_words_clean[w_idx1 - 1], word_clean],
+                                            f"acoustic_stutter_pair_verify:{word_clean}",
+                                            left_neighbor=asr_words_clean[w_idx1 - 2] if w_idx1 >= 2 else "",
+                                            right_neighbor=(
+                                                asr_words_clean[w_idx1 + 1]
+                                                if (w_idx1 + 1) < len(asr_words_clean)
+                                                else ""
+                                            ),
+                                            min_clear_prob=0.72,
+                                        ):
+                                            pair_cleared = True
+                                    elif (w_idx1 + 1) < len(asr_words) and (next_bound - w_en) <= 0.10 and asr_words_clean[w_idx1 + 1]:
+                                        next_en_p = float(asr_words[w_idx1 + 1].get("endSec", slice_t1))
+                                        if _isolated_slice_clears_stutter(
+                                            slice_t0,
+                                            min(total_sec, next_en_p + 0.03),
+                                            [word_clean, asr_words_clean[w_idx1 + 1]],
+                                            f"acoustic_stutter_pair_verify:{word_clean}",
+                                            left_neighbor=asr_words_clean[w_idx1 - 1] if w_idx1 > 0 else "",
+                                            right_neighbor=(
+                                                asr_words_clean[w_idx1 + 2]
+                                                if (w_idx1 + 2) < len(asr_words_clean)
+                                                else ""
+                                            ),
+                                            min_clear_prob=0.72,
+                                        ):
+                                            pair_cleared = True
+                                    if pair_cleared:
+                                        cleared_intra_word_indices.add(w_idx1)
+                                        continue
                             is_verified_stutter = True
                             stutter_word = word_clean
                 elif w_idx1 is None and w_idx2 is not None and m_next == k + 1:
@@ -11780,6 +12050,50 @@ def verify_whisper_smoothed_stutters(
     for src_idx, asr_idx in matched_pairs:
         sw = source_words_clean[src_idx]
         aw = asr_words_clean[asr_idx]
+        w_obj = asr_words[asr_idx]
+        if str(w_obj.get("word", "")).strip().startswith("-"):
+            continue
+        w_st = float(w_obj.get("startSec", 0.0))
+        w_en = float(w_obj.get("endSec", w_st))
+        w_dur = w_en - w_st
+        prev_en_raw = float(asr_words[asr_idx - 1].get("endSec", 0.0)) if asr_idx > 0 else 0.0
+        is_bloated_short_gap_word = bool(
+            sw
+            and len(sw) == 1
+            and src_idx > 0
+            and asr_idx > 0
+            and sw not in intentional_repeats
+            and src_idx not in pm_covered_src
+            and not _is_numeric_scope_word(sw)
+            and w_dur >= 0.45
+            and (w_st - prev_en_raw) >= 0.24
+        )
+        if is_bloated_short_gap_word:
+            candidates.append({
+                "priority": (1, 0.20),
+                "src_idx": src_idx,
+                "asr_idx": asr_idx,
+                "sw": sw,
+                "w_st": w_st,
+                "w_en": w_en,
+                "w_prob": float(w_obj.get("probability", 1.0)),
+                "speech_onset": w_st,
+                "speech_offset": w_en,
+                "expected_syl": 1,
+                "is_proper_noun": False,
+                "trigger_a": False,
+                "trigger_c": False,
+                "trigger_echo": False,
+                "trigger_bloated_short": True,
+                "prev_src_idx": -1,
+                "prev_sw": "",
+                "vr1_st_sec": w_st,
+                "c_ext_end": w_en,
+                "intrusive_sib": False,
+                "sib_end_sec": 0.0,
+                "meta": f"bloated_short_gap dur={w_dur:.2f}s gap={w_st - prev_en_raw:.2f}s",
+            })
+            continue
         if (
             not sw
             or len(sw) < 2
@@ -11789,12 +12103,6 @@ def verify_whisper_smoothed_stutters(
             or _is_numeric_scope_word(aw)
         ):
             continue
-        w_obj = asr_words[asr_idx]
-        if str(w_obj.get("word", "")).strip().startswith("-"):
-            continue
-        w_st = float(w_obj.get("startSec", 0.0))
-        w_en = float(w_obj.get("endSec", w_st))
-        w_dur = w_en - w_st
         if w_dur <= 0.12:
             continue
         w_prob = float(w_obj.get("probability", 1.0))
@@ -12613,6 +12921,66 @@ def verify_whisper_smoothed_stutters(
             if (asr_idx + 1) < len(asr_words)
             else total_dur
         )
+
+        if cand.get("trigger_bloated_short"):
+            bl_t0 = max(0.0, speech_onset - 0.02)
+            bl_t1 = min(total_dur, speech_offset + 0.04)
+            if bl_t1 - bl_t0 >= 0.30 and src_idx >= 1:
+                if slice_budget is not None:
+                    slice_budget[0] -= 1
+                if secondary_reasons is not None:
+                    secondary_reasons.append(f"bloated_short_repeat:{sw}")
+                bl_toks = _transcribe_isolated_whisper_slice_with_timestamps(
+                    mono, sample_rate, bl_t0, bl_t1, whisper_model, lang_code, pad_sec=0.18, min_raw_sec=0.20
+                )
+                if bl_toks and len(bl_toks) >= 2:
+                    bl_clean = [t["clean"] for t in bl_toks if t["clean"]]
+                    for rep_k in (2, 1):
+                        if src_idx < rep_k or len(bl_clean) < rep_k + 1:
+                            continue
+                        prev_ctx = source_words_clean[src_idx - rep_k : src_idx]
+                        head_obs = bl_clean[:rep_k]
+                        if not all(are_words_equivalent(prev_ctx[m], head_obs[m]) for m in range(rep_k)):
+                            continue
+                        if not any(len(tok) >= 3 for tok in head_obs):
+                            continue
+                        if not (
+                            are_words_equivalent(sw, bl_clean[rep_k])
+                            or _is_minor_word_variant(sw, bl_clean[rep_k])
+                        ):
+                            continue
+                        win_s = max(0, src_idx - 2 * rep_k)
+                        win_e = min(len(source_words_clean), src_idx + rep_k + 1)
+                        src_win = source_words_clean[win_s:win_e]
+                        is_int_rep = any(
+                            src_win[wi : wi + rep_k] == head_obs
+                            and src_win[wi + rep_k : wi + 2 * rep_k] == head_obs
+                            for wi in range(0, len(src_win) - 2 * rep_k + 1)
+                        )
+                        if is_int_rep:
+                            continue
+                        rep_phrase = " ".join(
+                            str(t["raw"]).strip(" ,.;:!?\"'()") for t in bl_toks[:rep_k]
+                        ).strip() or " ".join(head_obs)
+                        t_bl_s = round(float(bl_toks[0]["startSec"]), 3)
+                        t_bl_e = round(float(bl_toks[rep_k - 1]["endSec"]), 3)
+                        verified_issues.append({
+                            "severity": "warning",
+                            "code": "REPEATED_WORD",
+                            "message": (
+                                f'Phát hiện lặp {"cụm từ" if rep_k >= 2 else "từ"} "{rep_phrase}" '
+                                f"— khoảng {format_timestamp(t_bl_s)}. Vui lòng nghe lại."
+                            ),
+                            "words": head_obs,
+                            "timeRange": [t_bl_s, max(t_bl_s, t_bl_e)],
+                            "sourceExcerpt": rep_phrase,
+                            "asrRawExcerpt": " ".join(t["raw"] for t in bl_toks),
+                            "asrNormalizedExcerpt": " ".join(bl_clean),
+                            "tokenSource": "secondary_slice_asr",
+                            "evidence": f"{cand['meta']}; isolated_asr='{' '.join(bl_clean)}'",
+                        })
+                        break
+            continue
 
         if cand.get("trigger_echo"):
             prev_sw_echo = str(cand.get("prev_sw") or "")
@@ -14544,13 +14912,23 @@ def validate_audio_quality(
                         secondary_reasons=shared_secondary_reasons,
                     ):
                         b_words = _norm_issue_words(brk_iss.get("words"))
+                        b_tr = brk_iss.get("timeRange") or [0.0, 0.0]
+                        b_t0, b_t1 = float(b_tr[0]), float(b_tr[1] if len(b_tr) > 1 else b_tr[0])
+                        if any(
+                            iss.get("code") == "REPEATED_WORD"
+                            and (
+                                (min(b_t1, float(iss["timeRange"][1])) - max(b_t0, float(iss["timeRange"][0]))) >= 0.05
+                                or abs(b_t0 - float(iss["timeRange"][0])) <= 0.25
+                            )
+                            for iss in alignment_issues
+                            if iss.get("timeRange")
+                        ):
+                            continue
                         if b_words and (
                             b_words in stutter_or_repeat_word_pairs
                             or any(w in stutter_or_repeat_single_words for w in b_words)
                         ):
                             continue
-                        b_tr = brk_iss.get("timeRange") or [0.0, 0.0]
-                        b_t0, b_t1 = float(b_tr[0]), float(b_tr[1] if len(b_tr) > 1 else b_tr[0])
                         if b_words and any(
                             b_words[0] == hw_c and -0.08 <= (b_t0 - hw_t1) <= 0.35
                             for hw_c, hw_t1 in echo_host_ends
@@ -14598,6 +14976,14 @@ def validate_audio_quality(
                     alignment_issues.append(sk_iss)
             except Exception as skipped_err:
                 log(f"[audio_quality] Skipped clause pause check failed: {skipped_err}")
+            try:
+                # Step 7: Excessively long inter-sentence gaps with audible breath or dead silence (>= 1.25s)
+                breath_issues = detect_excessive_sentence_breath_pauses(
+                    text, detected_words, data_wave, sr_wave, speed=speed
+                )
+                alignment_issues.extend(breath_issues)
+            except Exception as breath_err:
+                log(f"[audio_quality] Sentence breath pause check failed: {breath_err}")
         t_pause_ms = round((time.perf_counter() - t_pause0) * 1000.0, 2)
         metrics["secondaryWhisperCalls"] = max(
             0,

@@ -307,6 +307,82 @@ class TestOmniVoiceAdapterAdvancedSettings(unittest.TestCase):
         kwargs = mock_model.generate.call_args[1]
         self.assertNotIn("duration", kwargs)
 
+    def test_omnivoice_syllable_calibrated_duration_and_overrides(self):
+        import tempfile
+        import soundfile as sf
+        from voxlab_sidecar.tts.omnivoice_adapter import _estimate_calibrated_duration_sec
+
+        sr = 24000
+        # 9.6s reference with 6.9s active speech + 2.4s interior pauses (outer span 9.3s, ~4.8 syl/s)
+        ref_wave = np.zeros(int(9.6 * sr), dtype=np.float32)
+        t1 = np.linspace(0, 3.4, int(3.4 * sr), endpoint=False, dtype=np.float32)
+        t2 = np.linspace(0, 3.5, int(3.5 * sr), endpoint=False, dtype=np.float32)
+        ref_wave[int(0.1 * sr) : int(3.5 * sr)] = 0.08 * np.sin(2 * np.pi * 220 * t1)
+        ref_wave[int(5.9 * sr) : int(9.4 * sr)] = 0.08 * np.sin(2 * np.pi * 220 * t2)
+        ref_txt = (
+            "And we'll have every employee enabled by at least one or more agents, "
+            "and we're gonna have a workforce that is human and agentic."
+        )
+        en_text = (
+            "Every year, American homeowners watch local property taxes creep higher to fund "
+            "city rail projects that cost $1 billion a mile, tear up neighborhood streets for "
+            "a decade, and still leave retired drivers paying $45 to $70 for a single rideshare "
+            "to the airport or a medical clinic."
+        )
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            ref_path = tf.name
+        try:
+            sf.write(ref_path, ref_wave, sr)
+            cal = _estimate_calibrated_duration_sec(en_text, ref_txt, ref_path, speed=1.0)
+            self.assertIsNotNone(cal)
+            self.assertGreater(cal, 16.0)
+            self.assertLess(cal, 21.0)
+
+            # Vietnamese & short English texts must return None (untouched)
+            self.assertIsNone(
+                _estimate_calibrated_duration_sec(
+                    "Xin chào đây là bản kiểm tra giọng đọc tiếng Việt dài hơn tám từ nhé.",
+                    ref_txt,
+                    ref_path,
+                    speed=1.0,
+                )
+            )
+            self.assertIsNone(_estimate_calibrated_duration_sec("Short sentence.", ref_txt, ref_path, speed=1.0))
+
+            adapter = OmniVoiceAdapter()
+            mock_model = MagicMock()
+            mock_model.sampling_rate = 24000
+            mock_model.generate.return_value = [np.zeros(24000, dtype=np.float32)]
+            adapter._model = mock_model
+
+            # Auto-calibrated when duration is omitted
+            req_auto = SynthesisRequest(
+                text=en_text,
+                language="en",
+                ref_audio_path=ref_path,
+                ref_text=ref_txt,
+                extra={"duration": None},
+            )
+            adapter.synthesize(req_auto)
+            kwargs_auto = mock_model.generate.call_args[1]
+            self.assertEqual(kwargs_auto.get("duration"), cal)
+
+            # Explicit user duration always wins
+            req_explicit = SynthesisRequest(
+                text=en_text,
+                language="en",
+                ref_audio_path=ref_path,
+                ref_text=ref_txt,
+                extra={"duration": 15.5},
+            )
+            adapter.synthesize(req_explicit)
+            kwargs_exp = mock_model.generate.call_args[1]
+            self.assertEqual(kwargs_exp.get("duration"), 15.5)
+        finally:
+            if os.path.exists(ref_path):
+                os.remove(ref_path)
+
 
 class TestChatterboxAdapterAdvancedSettings(unittest.TestCase):
     def test_chatterbox_turbo_parameters_and_clamping(self):

@@ -2,6 +2,20 @@
 
 All notable changes to **VoxLab** are documented in this file.
 
+## [1.0.9] — 2026-12-14
+
+### Fixed & Improved
+- **Sửa lỗi nút "Mở thư mục" trên Windows cho tác vụ Hàng loạt & Lịch sử (`fs_show_in_folder`)**:
+  - Chuẩn hóa toàn bộ dấu gạch chéo `/` sang `\` trước khi gọi `explorer.exe`, xử lý an toàn đường dẫn thư mục gốc ổ đĩa và tự động fallback sang thư mục cha khi tệp kết quả đã bị di chuyển/xóa.
+- **Nâng cấp Hậu kiểm Toàn Diện (`Hậu kiểm v4.5.6`)**:
+  - **Bắt lặp cụm từ bị Whisper làm mượt (`REPEATED_WORD`)**: Phát hiện lặp cụm 1–3 từ qua khoảng lặng ngay cả khi Whisper Pass 1 tự lược bỏ cụm lặp và dồn thời lượng vào từ 1 ký tự liền sau (như `"is no longer | no longer a"` bị gộp vào `'a'`), chấm dứt việc gán nhầm thành lỗi đứt trong từ.
+  - **Trần im lặng không dấu câu & siết cụm động từ (`UNPUNCTUATED_PAUSE_CEILING_SEC`)**: Phát hiện chính xác các khoảng lặng chết `>= 0.435s` ở vị trí không dấu câu (như `"taxes | creep"`, `"projects | that"`, `"70 | for"`, `"cheap | underground"`, `"proved | cheap"`), bổ sung `"so"` vào nhóm đầu cụm và `"tear"` vào động từ cụm (`"tear | up"`).
+  - **Sửa gán nhầm `mode=C` & giảm báo giả từ trôi chảy**: Mở rộng cửa sổ `pre` khi từ kế trước sát ranh giới để không cắt cụt âm tiết đầu (như `"airport | or"` được phân loại đúng là ngắt giữa hai từ thay vì đứt trong từ `"airport"`), và bổ sung đối chứng 2 từ cho các ca nghi vấn vấp đầu từ có độ tin cậy cao (`prob >= 0.98`).
+  - **Phát hiện khoảng nghỉ giữa câu quá dài kèm tiếng hít thở**: Bắt các khoảng dừng giữa câu `>= 0.95s` có tiếng hít thở rõ hoặc im lặng quá `>= 1.25s` trong cùng một đoạn audio.
+- **Tối ưu thời lượng OmniVoice & làm dịu tiếng hít thở (`Audio Synthesis & Seam Normalization`)**:
+  - Bổ sung bộ hiệu chỉnh thời lượng theo nhịp âm tiết giọng mẫu (`_estimate_calibrated_duration_sec`) cho tiếng Anh khi bộ ước lượng mặc định cấp dư khung thời gian (giảm hẳn tình trạng tự chèn khoảng ngắt bất thường và kéo dài/lặp âm xát `/s/` → `/ss/` ở cuối từ).
+  - Mở rộng ngưỡng dò tiếng hít thở nội đoạn trong `normalize_internal_breath_seams` (`> -46.5 dB`) để làm dịu các nhịp lấy hơi rõ hơn.
+
 ## [1.0.8] — 2026-12-05
 
 ### Fixed & Improved

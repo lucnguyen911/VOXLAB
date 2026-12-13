@@ -1059,18 +1059,49 @@ pub async fn fs_concat_pcm_wavs(
         .map_err(|e| e.to_string())?
 }
 
+#[cfg(target_os = "windows")]
+fn normalize_windows_explorer_path(path: &Path) -> String {
+    let normalized: PathBuf = path.components().collect();
+    normalized.to_string_lossy().replace('/', "\\")
+}
+
+#[cfg(target_os = "windows")]
+fn format_windows_explorer_dir_arg(dir: &Path) -> String {
+    let win_path = normalize_windows_explorer_path(dir);
+    if win_path.ends_with('\\') && !win_path.contains(' ') {
+        win_path
+    } else {
+        format!("\"{}\"", win_path)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_explorer_arg(target: &Path) -> Result<String, String> {
+    if target.is_dir() {
+        return Ok(format_windows_explorer_dir_arg(target));
+    }
+    if target.exists() {
+        let win_path = normalize_windows_explorer_path(target);
+        return Ok(format!("/select,\"{}\"", win_path));
+    }
+    if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
+        return Ok(format_windows_explorer_dir_arg(parent));
+    }
+    Err(format!(
+        "Path does not exist: {}",
+        normalize_windows_explorer_path(target)
+    ))
+}
+
 #[tauri::command]
 pub fn fs_show_in_folder(path: String) -> Result<(), String> {
     let p = absolute(&path)?;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        let arg = build_windows_explorer_arg(&p)?;
         let mut cmd = std::process::Command::new("explorer.exe");
-        if p.is_dir() {
-            cmd.raw_arg(format!("\"{}\"", p.to_string_lossy()));
-        } else {
-            cmd.raw_arg(format!("/select,\"{}\"", p.to_string_lossy()));
-        }
+        cmd.raw_arg(arg);
         cmd.spawn().map_err(|e| e.to_string())?;
     }
     #[cfg(not(target_os = "windows"))]
@@ -1419,6 +1450,57 @@ mod tests {
         assert_eq!(active3, default_expected);
         assert_eq!(default3, default_expected);
         assert!(!is_custom3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_explorer_arg_normalizes_slashes_and_fallbacks() {
+        let base = std::env::temp_dir().join(format!("voxlab-explorer-arg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub_dir = base.join("Sản Xuất").join("Tháng 12");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let file_path = sub_dir.join("03.srt");
+        std::fs::write(&file_path, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+
+        // 1. Existing file passed with forward slashes `/` (spaces + UTF-8)
+        let slash_file = PathBuf::from(file_path.to_string_lossy().replace('\\', "/"));
+        let file_arg = build_windows_explorer_arg(&slash_file).unwrap();
+        let selected_part = file_arg
+            .strip_prefix("/select,")
+            .expect("file arg must start with /select,");
+        assert!(!selected_part.contains('/'), "selected path must not contain '/': {file_arg}");
+        assert_eq!(file_arg, format!("/select,\"{}\"", file_path.to_string_lossy()));
+
+        // 2. Existing directory passed with forward slashes `/` and trailing `/`
+        let slash_dir = PathBuf::from(format!("{}/", sub_dir.to_string_lossy().replace('\\', "/")));
+        let dir_arg = build_windows_explorer_arg(&slash_dir).unwrap();
+        assert!(!dir_arg.contains('/'), "explorer dir arg must not contain '/': {dir_arg}");
+        assert!(!dir_arg.ends_with("\\\""), "explorer dir arg must not end with escaped quote: {dir_arg}");
+        assert_eq!(dir_arg, format!("\"{}\"", sub_dir.to_string_lossy()));
+
+        // 3. Non-existent file inside existing directory falls back to parent directory
+        let missing_in_existing_dir = PathBuf::from(format!(
+            "{}/missing.srt",
+            sub_dir.to_string_lossy().replace('\\', "/")
+        ));
+        let fallback_arg = build_windows_explorer_arg(&missing_in_existing_dir).unwrap();
+        assert!(!fallback_arg.contains('/'));
+        assert_eq!(fallback_arg, format!("\"{}\"", sub_dir.to_string_lossy()));
+
+        // 4. Completely non-existent file and non-existent parent returns Err
+        let nowhere = PathBuf::from(format!(
+            "{}/nonexistent_subdir/missing.srt",
+            base.to_string_lossy().replace('\\', "/")
+        ));
+        assert!(build_windows_explorer_arg(&nowhere).is_err());
+
+        // 5. Drive root path does not produce escaped trailing quote `\"`
+        let root_arg = build_windows_explorer_arg(Path::new("C:/")).unwrap();
+        assert!(!root_arg.contains('/'));
+        assert!(!root_arg.contains("\\\""));
+        assert_eq!(root_arg, "C:\\");
 
         let _ = std::fs::remove_dir_all(&base);
     }

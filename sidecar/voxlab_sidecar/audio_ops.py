@@ -405,7 +405,7 @@ def normalize_internal_breath_seams(
 
         valley_min_db = float(np.min(rms_db[inner_s:safe_e]))
         valley_max_db = float(np.max(rms_db[inner_s:safe_e]))
-        if valley_min_db < -47.0 and valley_max_db > -44.0:
+        if valley_min_db < -47.0 and valley_max_db > -46.5:
             s0 = inner_s * frame_len
             s1 = safe_e * frame_len
             span = s1 - s0

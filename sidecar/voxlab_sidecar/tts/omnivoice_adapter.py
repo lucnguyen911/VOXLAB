@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -61,6 +62,183 @@ def _find_default_sample() -> str | None:
     )
     if os.path.isfile(base):
         return base
+    return None
+
+
+def _count_en_word_syllables(word: str) -> int:
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if not w:
+        return 0
+    if len(w) <= 3:
+        return 1
+    # Normalize common silent-vowel sequences before counting vowel groups
+    w = re.sub(r"(?:tion|sion|cion|tious|cious|gion|llion|lion)", "shun", w)
+    w = re.sub(r"([bcdfghjklmnpqrstvwxz])e(?=(?:own|share|line|side|time|way|work|make|mate|holder))", r"\1", w)
+    groups = re.findall(r"[aeiouy]+", w)
+    cnt = len(groups)
+    if w.endswith("e") and not w.endswith(("le", "ye")) and cnt > 1:
+        cnt -= 1
+    elif w.endswith("es") and not re.search(r"(?:[cs]h|[sxz]|ge|ce)es$", w) and cnt > 1:
+        cnt -= 1
+    elif w.endswith("ed") and not w.endswith(("ted", "ded")) and cnt > 1:
+        cnt -= 1
+    return max(1, cnt)
+
+
+def _int_to_en_syllables(n: int) -> int:
+    if n < 0:
+        n = abs(n)
+    if n == 0:
+        return 1
+    if n < 20:
+        # 7 (seven) and 13-19 (thirteen..) are 2 syl, 11 (eleven) is 3 syl, others 1 syl
+        if n == 11 or n == 17:
+            return 3
+        if n == 7 or 13 <= n <= 19:
+            return 2
+        return 1
+    if n < 100:
+        tens, rem = divmod(n, 10)
+        t_syl = 3 if tens == 7 else 2
+        return t_syl + (_int_to_en_syllables(rem) if rem else 0)
+    if n < 1000:
+        h, rem = divmod(n, 100)
+        return _int_to_en_syllables(h) + 2 + (_int_to_en_syllables(rem) if rem else 0)
+    if n < 1_000_000:
+        k, rem = divmod(n, 1000)
+        return _int_to_en_syllables(k) + 2 + (_int_to_en_syllables(rem) if rem else 0)
+    m, rem = divmod(n, 1_000_000)
+    return _int_to_en_syllables(m) + 2 + (_int_to_en_syllables(rem) if rem else 0)
+
+
+def _estimate_english_spoken_syllables(text: str) -> int:
+    total = 0
+    for tok in re.findall(r"[$€£¥]?\d[\d,]*(?:\.\d+)?%?|[A-Za-z]+(?:'[A-Za-z]+)?", text):
+        if re.search(r"\d", tok):
+            has_currency = tok[0] in "$€£¥"
+            has_pct = tok.endswith("%")
+            num_str = tok.lstrip("$€£¥").rstrip("%").replace(",", "")
+            if "." in num_str:
+                int_p, frac_p = num_str.split(".", 1)
+                syl = (_int_to_en_syllables(int(int_p)) if int_p.isdigit() else 1) + 1 + max(1, len(frac_p))
+            elif num_str.isdigit():
+                syl = _int_to_en_syllables(int(num_str))
+            else:
+                syl = 2
+            if has_currency:
+                syl += 2  # "dollars"
+            if has_pct:
+                syl += 2  # "percent"
+            total += syl
+        else:
+            total += _count_en_word_syllables(tok)
+    return max(1, total)
+
+
+def _estimate_punctuation_pause_sec(text: str) -> float:
+    stripped = text.strip()
+    total = 0.0
+    for idx, ch in enumerate(stripped):
+        if idx == len(stripped) - 1 and ch in ".!?":
+            continue  # trailing punctuation has no following speech pause
+        if ch == ",":
+            total += 0.20
+        elif ch in ";:":
+            total += 0.28
+        elif ch in ".!?":
+            total += 0.45
+    return total
+
+
+def _measure_ref_durations_sec(ref_audio_path: str) -> tuple[float, float] | None:
+    """Returns `(outer_active_span_sec, speech_only_sec)` for a reference audio file."""
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        info = sf.info(ref_audio_path)
+        raw_dur = float(info.duration)
+        if raw_dur < 1.0:
+            return None
+        data, sr = sf.read(ref_audio_path, dtype="float32", always_2d=True)
+        if data.size == 0 or sr <= 0:
+            return None
+        mono = data.mean(axis=1)
+        frame = max(1, int(round(0.020 * sr)))
+        if mono.size < frame:
+            return (0.95 * raw_dur, 0.90 * raw_dur)
+        n_frames = mono.size // frame
+        rms = np.sqrt(np.mean(mono[: n_frames * frame].reshape(n_frames, frame) ** 2, axis=1))
+        active_mask = rms >= 0.008
+        active_idx = np.where(active_mask)[0]
+        if active_idx.size == 0:
+            return (0.95 * raw_dur, 0.90 * raw_dur)
+        outer_dur = ((int(active_idx[-1]) - int(active_idx[0]) + 1) * frame) / float(sr)
+        # Bridge 1-frame (20ms) stop closures inside active speech
+        bridged = active_mask.copy()
+        for k in range(1, bridged.size - 1):
+            if not bridged[k] and bridged[k - 1] and bridged[k + 1]:
+                bridged[k] = True
+        speech_only_dur = (int(np.sum(bridged)) * frame) / float(sr)
+        return (
+            max(1.0, outer_dur) if outer_dur >= 1.0 else (0.95 * raw_dur),
+            max(0.8, speech_only_dur),
+        )
+    except Exception:
+        return None
+
+
+def _estimate_calibrated_duration_sec(
+    text: str,
+    ref_text: str,
+    ref_audio_path: str,
+    speed: float | None = None,
+) -> float | None:
+    """Calibrates OmniVoice target duration for Latin/English-dominant text when
+    RuleDurationEstimator over-allocates frames (which causes mid-sentence pauses and /s/->/ss/ stretching).
+    Returns None when OmniVoice's native estimator is already well-aligned or text is non-English/short.
+    """
+    if not text or not ref_text or not ref_audio_path or not os.path.isfile(ref_audio_path):
+        return None
+    words = text.strip().split()
+    if len(words) < 8:
+        return None
+    alpha_chars = [c for c in text if c.isalpha()]
+    if not alpha_chars:
+        return None
+    ascii_alpha = sum(1 for c in alpha_chars if c.isascii())
+    if (ascii_alpha / float(len(alpha_chars))) < 0.90:
+        return None
+
+    ref_durs = _measure_ref_durations_sec(ref_audio_path)
+    if ref_durs is None:
+        return None
+    ref_outer_dur, ref_speech_dur = ref_durs
+    if ref_outer_dur < 1.0 or ref_speech_dur < 0.8:
+        return None
+
+    eff_speed = float(speed) if (speed is not None and float(speed) > 0) else 1.0
+    ref_syls = _estimate_english_spoken_syllables(ref_text)
+    tgt_syls = _estimate_english_spoken_syllables(text)
+    tgt_punct_sec = _estimate_punctuation_pause_sec(text)
+
+    ref_syl_rate = max(3.0, min(6.0, ref_syls / ref_speech_dur))
+    # Include ~15ms/word micro-closure allowance + punctuation pauses
+    cal_dur = ((tgt_syls / ref_syl_rate) + (0.015 * len(words)) + tgt_punct_sec) / eff_speed
+
+    try:
+        from omnivoice.utils.duration import RuleDurationEstimator
+
+        est = RuleDurationEstimator()
+        ref_tokens = max(1, int(ref_outer_dur * 25.0))
+        raw_tokens = max(1, int(est.estimate_duration(text, ref_text, ref_tokens)))
+        raw_dur = (raw_tokens / 25.0) / eff_speed
+    except Exception:
+        return None
+
+    if raw_dur > cal_dur * 1.06:
+        calibrated = max(cal_dur, 0.85 * raw_dur)
+        return round(max(0.5, min(300.0, calibrated)), 3)
     return None
 
 
@@ -155,6 +333,15 @@ class OmniVoiceAdapter(TtsEngineAdapter):
                     kwargs["duration"] = max(0.1, min(300.0, dur_val))
             except (ValueError, TypeError):
                 pass
+        elif kwargs.get("ref_audio") and kwargs.get("ref_text"):
+            cal_dur = _estimate_calibrated_duration_sec(
+                req.text,
+                str(kwargs["ref_text"]),
+                str(kwargs["ref_audio"]),
+                speed=req.speed,
+            )
+            if cal_dur is not None and cal_dur > 0:
+                kwargs["duration"] = cal_dur
 
         audios = self._model.generate(**kwargs)
         return np.asarray(audios[0], dtype=np.float32), int(self._model.sampling_rate)

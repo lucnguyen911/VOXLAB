@@ -5,7 +5,7 @@ import { loadSubtitleSettings } from "../subtitle/profiles";
 import { getEffectiveRules, prepareSpokenText } from "../pronunciation";
 import { replacePauseTokensWithBoundary } from "../pause";
 
-export const QUALITY_VALIDATOR_VERSION = "4.5.5";
+export const QUALITY_VALIDATOR_VERSION = "4.5.6";
 export const MAX_AUTO_VALIDATION_RETRIES = 1;
 
 /**

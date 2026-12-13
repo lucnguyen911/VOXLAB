@@ -8583,6 +8583,137 @@ class AudioQualityTest(unittest.TestCase):
             [],
         )
 
+    def test_v456_smoothed_phrase_repeat_unpunctuated_ceiling_airport_guard_and_breath_pause(self):
+        from types import SimpleNamespace
+
+        class SeqMockWhisper:
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self._idx = 0
+
+            def transcribe(self, *_args, **_kwargs):
+                resp = self._responses[min(self._idx, len(self._responses) - 1)]
+                self._idx += 1
+                words = [
+                    SimpleNamespace(
+                        word=wd,
+                        start=0.18 + 0.14 * i,
+                        end=0.30 + 0.14 * i,
+                        probability=prob,
+                    )
+                    for i, (wd, prob) in enumerate(resp)
+                ]
+                return [SimpleNamespace(words=words)], SimpleNamespace(language="en")
+
+        # 1. mode=C catches smoothed phrase repeat ('is no longer | no longer a') as REPEATED_WORD, not intra_word
+        text_rep = "Elon Musk proved cheap underground transit is no longer a punchline."
+        wave_rep, sr, asr_rep = self._phrase_audio([
+            ("Elon", 0.20, 0.0), ("Musk", 0.22, 0.0), ("proved", 0.24, 0.0), ("cheap", 0.22, 0.0),
+            ("underground", 0.32, 0.0), ("transit", 0.28, 0.0), ("is", 0.14, 0.0), ("no", 0.18, 0.0),
+            ("longer", 0.24, 0.49), ("a", 0.72, 0.0), ("punchline.", 0.35, 0.0),
+        ])
+        brk_rep = audio_quality.detect_broken_word_pauses(
+            text_rep,
+            asr_rep,
+            wave_rep,
+            sr,
+            speed=1.0,
+            whisper_model=SeqMockWhisper([
+                [("is", 0.99), ("no", 0.99), ("longer", 0.99)],
+                [("no", 0.95), ("longer", 0.99), ("a", 0.85)],
+            ]),
+            language="en",
+            slice_budget=[4],
+        )
+        self.assertEqual(len(brk_rep), 1, brk_rep)
+        self.assertEqual(brk_rep[0]["code"], "REPEATED_WORD")
+        self.assertEqual(brk_rep[0]["words"], ["no", "longer"])
+
+        # 2. verify_whisper_smoothed_stutters catches bloated 1-char 'a' (0.72s after 0.49s gap) as REPEATED_WORD
+        sm_rep = audio_quality.verify_whisper_smoothed_stutters(
+            text=text_rep,
+            asr_words=asr_rep,
+            audio_data=wave_rep,
+            sample_rate=sr,
+            whisper_model=SeqMockWhisper([
+                [("no", 0.92), ("longer", 0.98), ("a", 0.88)],
+            ]),
+            language="en",
+            slice_budget=[4],
+        )
+        self.assertTrue(
+            any(i["code"] == "REPEATED_WORD" and i["words"] == ["no", "longer"] for i in sm_rep),
+            sm_rep,
+        )
+
+        # 3. mode=C with 140ms gap before 'airport' includes 'the' in pre slice and avoids false intra_word
+        text_air = "for a single rideshare to the airport or a medical clinic."
+        wave_air, sr, asr_air = self._phrase_audio([
+            ("for", 0.14, 0.0), ("a", 0.10, 0.0), ("single", 0.22, 0.0), ("rideshare", 0.32, 0.0),
+            ("to", 0.14, 0.0), ("the", 0.16, 0.14), ("airport", 0.14, 0.48),
+            ("or", 0.14, 0.0), ("a", 0.10, 0.0), ("medical", 0.24, 0.0), ("clinic.", 0.30, 0.0),
+        ])
+        brk_air = audio_quality.detect_broken_word_pauses(
+            text_air,
+            asr_air,
+            wave_air,
+            sr,
+            speed=1.0,
+            whisper_model=SeqMockWhisper([
+                [("the", 0.99), ("airport", 0.99)],
+                [("or", 0.90), ("a", 0.99), ("medical", 0.99)],
+            ]),
+            language="en",
+            slice_budget=[4],
+        )
+        self.assertEqual(brk_air, [], f"False intra_word on airport: {brk_air}")
+
+        # 4. detect_phrase_internal_pauses catches 'so | drop', 'tear | up', 'taxes | creep', 'cheap | underground', '70 | for', 'projects | that'
+        text_p1 = "Local property taxes creep higher to fund city rail projects that cost 70 for a rideshare."
+        wave_p1, sr, asr_p1 = self._phrase_audio([
+            ("Local", 0.20, 0.0), ("property", 0.26, 0.0), ("taxes", 0.24, 0.44), ("creep", 0.22, 0.0),
+            ("higher", 0.22, 0.0), ("to", 0.12, 0.0), ("fund", 0.18, 0.0), ("city", 0.20, 0.0),
+            ("rail", 0.18, 0.0), ("projects", 0.26, 0.46), ("that", 0.16, 0.0), ("cost", 0.20, 0.0),
+            ("70", 0.28, 0.44), ("for", 0.14, 0.0), ("a", 0.10, 0.0), ("rideshare.", 0.30, 0.0),
+        ])
+        p1_issues = audio_quality.detect_phrase_internal_pauses(text_p1, asr_p1, wave_p1, sr, speed=1.0)
+        p1_pairs = [i["words"] for i in p1_issues]
+        self.assertIn(["taxes", "creep"], p1_pairs)
+        self.assertIn(["projects", "that"], p1_pairs)
+        self.assertIn(["70", "for"], p1_pairs)
+
+        text_p2 = "Tear up streets, cheap underground transit, so drop your vote."
+        wave_p2, sr, asr_p2 = self._phrase_audio([
+            ("Tear", 0.20, 0.58), ("up", 0.14, 0.0), ("streets,", 0.28, 0.20),
+            ("cheap", 0.20, 0.57), ("underground", 0.34, 0.0), ("transit,", 0.28, 0.20),
+            ("so", 0.16, 0.45), ("drop", 0.22, 0.0), ("your", 0.14, 0.0), ("vote.", 0.24, 0.0),
+        ])
+        p2_issues = audio_quality.detect_phrase_internal_pauses(text_p2, asr_p2, wave_p2, sr, speed=1.0)
+        p2_pairs = [i["words"] for i in p2_issues]
+        self.assertIn(["tear", "up"], p2_pairs)
+        self.assertIn(["cheap", "underground"], p2_pairs)
+        self.assertIn(["so", "drop"], p2_pairs)
+
+        # 5. detect_excessive_sentence_breath_pauses catches 1.04s gap with 150ms breath burst, leaves clean 1.0s alone
+        text_br = "Transit is no longer a punchline. Now I want to hear."
+        wave_clean_1s, sr, asr_clean_1s = self._phrase_audio([
+            ("Transit", 0.24, 0.0), ("is", 0.12, 0.0), ("no", 0.14, 0.0), ("longer", 0.22, 0.0),
+            ("a", 0.10, 0.0), ("punchline.", 0.30, 1.00),
+            ("Now", 0.18, 0.0), ("I", 0.10, 0.0), ("want", 0.18, 0.0), ("to", 0.12, 0.0), ("hear.", 0.24, 0.0),
+        ])
+        self.assertEqual(
+            audio_quality.detect_excessive_sentence_breath_pauses(text_br, asr_clean_1s, wave_clean_1s, sr, speed=1.0),
+            [],
+        )
+        wave_breath = wave_clean_1s.copy()
+        gap_s0 = int((asr_clean_1s[5]["endSec"] + 0.40) * sr)
+        gap_s1 = int((asr_clean_1s[5]["endSec"] + 0.56) * sr)
+        rng = np.random.default_rng(7)
+        wave_breath[gap_s0:gap_s1] = (rng.normal(0.0, 0.0055, size=gap_s1 - gap_s0)).astype(np.float32)
+        br_issues = audio_quality.detect_excessive_sentence_breath_pauses(text_br, asr_clean_1s, wave_breath, sr, speed=1.0)
+        self.assertEqual(len(br_issues), 1, br_issues)
+        self.assertEqual(br_issues[0]["pauseContext"], "sentence_breath_pause")
+
 
 if __name__ == "__main__":
     unittest.main()
