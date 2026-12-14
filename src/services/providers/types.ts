@@ -1,5 +1,6 @@
 import { VoiceProfile, VoiceProviderId, VoiceSourceType, VoiceAvailability } from "../../types/ui";
 import { SupportedLang } from "../../i18n/translations";
+import type { PronunciationRule } from "../pronunciation/types";
 
 export interface ProviderCapabilities {
   streaming: boolean;
@@ -25,6 +26,7 @@ export interface ProviderSynthesizeParams {
   speed?: number;
   pitch?: number;
   volume?: number;
+  pronunciationRules?: PronunciationRule[];
   onProgress?: (pct: number, stage: string) => void;
 }
 

@@ -44,6 +44,7 @@ import { edgeTtsProvider } from "../../providers/edgeProvider";
 import { googleTranslateTtsProvider } from "../../providers/googleProvider";
 import { resolveBatchVoiceTarget } from "../batchModelResolver";
 import { getEffectiveRules } from "../../pronunciation";
+import { normalizeText, getDefaultEnabledGroupIds } from "../../normalizer/engine";
 import {
   validateChunkAudioQuality,
   countChunkQualityIssues,
@@ -173,13 +174,28 @@ export class DubbingExecutor {
     } = resolveBatchVoiceTarget(dubSnapshot?.voiceId, dubSnapshot?.ttsModel);
     const speed =
       dubSnapshot?.speed && dubSnapshot.speed !== 1 ? dubSnapshot.speed : undefined;
-    const effectiveRules = getEffectiveRules("dubbing");
+    const textSnapshot =
+      job.effectiveConfigSnapshot?.tasks.text || job.configOverrides.text;
+    const enabledGroupIds = Array.isArray(textSnapshot?.normalizationGroups)
+      ? textSnapshot.normalizationGroups
+      : getDefaultEnabledGroupIds();
+    const applyPronunciationRules = textSnapshot?.applyPronunciationRules !== false;
+    const effectiveRules = applyPronunciationRules ? getEffectiveRules("dubbing") : [];
+    const normalizeDubbingText = (raw: string): string => {
+      const cleaned = normalizeCueTextForSpeech(raw);
+      if (enabledGroupIds.length === 0) return cleaned;
+      const normalized = normalizeText(cleaned, enabledGroupIds, {
+        pronunciationRules: effectiveRules,
+        projectId: "dubbing",
+      }).normalizedText.trim();
+      return normalized || cleaned;
+    };
     if (!isOnlineVoice) {
       try {
         ai.resolveEngine(
           model,
           voiceId,
-          cues.map((c) => normalizeCueTextForSpeech(c.text)).join(" "),
+          cues.map((c) => normalizeDubbingText(c.text)).join(" "),
           undefined,
           speed
         );
@@ -206,6 +222,7 @@ export class DubbingExecutor {
           text: cleanText,
           outputPath,
           speed,
+          pronunciationRules: effectiveRules,
         });
       }
       if (isEdgeVoice) {
@@ -218,6 +235,7 @@ export class DubbingExecutor {
           ...(dubSnapshot?.volume !== undefined
             ? { volume: dubSnapshot.volume > 2 ? dubSnapshot.volume / 100 : dubSnapshot.volume }
             : {}),
+          pronunciationRules: effectiveRules,
         });
       }
       return ai.synthesize({
@@ -248,7 +266,7 @@ export class DubbingExecutor {
 
         const group = groups[gIdx];
         const primaryCueIndex = group.sourceCueIds[0];
-        const cleanText = normalizeCueTextForSpeech(group.speechText || group.sourceText);
+        const cleanText = normalizeDubbingText(group.speechText || group.sourceText);
         const groupSpanSec = Math.max(0.2, Number((group.endSec - group.startSec).toFixed(3)));
         const availableSec = Math.max(groupSpanSec, group.availableDurationSec);
 
@@ -320,7 +338,7 @@ export class DubbingExecutor {
 
         const cue = cues[i];
         const nextCue = cues[i + 1];
-        const cleanText = normalizeCueTextForSpeech(cue.text);
+        const cleanText = normalizeDubbingText(cue.text);
         const cueDuration = Math.max(0.2, Number((cue.endSec - cue.startSec).toFixed(3)));
         const availableSec = nextCue
           ? Math.max(cueDuration, Number((nextCue.startSec - cue.startSec - DEFAULT_SAFETY_GAP_SEC).toFixed(3)))

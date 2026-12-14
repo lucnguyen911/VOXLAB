@@ -968,7 +968,7 @@ export class EdgeTtsProvider implements TtsProviderAdapter {
     }
 
     const { getEffectiveRules, prepareSpokenText } = await import("../pronunciation");
-    const rules = getEffectiveRules();
+    const rules = options.pronunciationRules ?? getEffectiveRules();
     const spokenText = prepareSpokenText(options.text, { rules, engine: "edge" }).spokenText;
 
     const { invoke } = await import("@tauri-apps/api/core");

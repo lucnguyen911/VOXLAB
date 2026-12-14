@@ -97,6 +97,20 @@ export function computeJobConfigDiff(
     }
   }
 
+  if (!isDeepEqual(snapshot.tasks.text, workingConfig.tasks.text)) {
+    const speechTasksInSeq = tasksToCheck.filter(
+      (t) => t === "tts" || t === "dialogue" || t === "dubbing"
+    );
+    if (speechTasksInSeq.length > 0) {
+      for (const speechTask of speechTasksInSeq) {
+        if (!changedTasks.includes(speechTask)) {
+          changedTasks.push(speechTask);
+        }
+      }
+      changedFields.push("tasks.text");
+    }
+  }
+
   const aiConfigChanged = changedTasks.length > 0;
 
   // 2. Compare Output Configurations

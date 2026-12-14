@@ -615,8 +615,9 @@ export class GoogleTranslateTtsProvider implements TtsProviderAdapter {
 
     const mapping = resolveGoogleVoiceMapping(options.voiceId);
     const { getEffectiveRules, prepareSpokenText } = await import("../pronunciation");
+    const rules = options.pronunciationRules ?? getEffectiveRules();
     const spokenText = prepareSpokenText(options.text, {
-      rules: getEffectiveRules(),
+      rules,
       language: mapping.lang,
       engine: "google_translate",
     }).spokenText;

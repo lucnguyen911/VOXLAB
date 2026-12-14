@@ -18,6 +18,7 @@ import {
   Sliders,
   Settings2,
   Zap,
+  FileText,
 } from "lucide-react";
 import {
   BatchJob,
@@ -59,6 +60,9 @@ import {
   DEFAULT_TTS_SETTINGS,
 } from "../../components/inspector/TtsInspector";
 import { VoiceSelectionModal } from "../../components/modals/VoiceSelectionModal";
+import { PronunciationManagerModal } from "../../components/modals/PronunciationManagerModal";
+import { BatchTextConfigPanel } from "./BatchTextConfigPanel";
+import { getDefaultTextSnapshot } from "../../services/batch/configSnapshotResolver";
 import { CountryFlag } from "../../components/common/CountryFlag";
 import {
   getVoiceLanguageInfo,
@@ -168,7 +172,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
   const { t, lang } = useI18n();
 
   const [activeTab, setActiveTab] = useState<
-    "output" | "tts" | "dialogue" | "transcription" | "translation" | "dubbing"
+    "output" | "tts" | "dialogue" | "transcription" | "translation" | "dubbing" | "text"
   >("output");
   const [voices, setVoices] = useState<VoiceProfile[]>(loadAvailableVoices);
   const [isTtsVoiceModalOpen, setIsTtsVoiceModalOpen] = useState(false);
@@ -177,6 +181,8 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
   const [isDubbingVoiceModalOpen, setIsDubbingVoiceModalOpen] = useState(false);
   const [isDubbingPausesOpen, setIsDubbingPausesOpen] = useState(false);
   const [isDubbingAdvancedOpen, setIsDubbingAdvancedOpen] = useState(false);
+  const [isPronunciationModalOpen, setIsPronunciationModalOpen] = useState(false);
+  const [pronunciationVersion, setPronunciationVersion] = useState(0);
   const [recommendedAsrModel, setRecommendedAsrModel] = useState<string>("large-v3-turbo");
 
   useEffect(() => {
@@ -249,6 +255,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
   };
 
   return (
+    <>
     <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex justify-end animate-in fade-in duration-150">
       <div className="w-full max-w-md h-full bg-panel border-l border-borderDefault shadow-2xl flex flex-col overflow-hidden">
         {/* Drawer Header */}
@@ -273,7 +280,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab("output")}
-            className={`px-2.5 py-1 rounded font-semibold transition-colors cursor-pointer ${
+            className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer ${
               activeTab === "output"
                 ? "bg-accent/15 text-accent"
                 : "text-textMuted hover:text-textPrimary"
@@ -289,7 +296,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab("tts")}
-              className={`px-2.5 py-1 rounded font-semibold transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer ${
                 activeTab === "tts"
                   ? "bg-accent/15 text-accent"
                   : "text-textMuted hover:text-textPrimary"
@@ -306,7 +313,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab("dialogue")}
-              className={`px-2.5 py-1 rounded font-semibold transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer ${
                 activeTab === "dialogue"
                   ? "bg-accent/15 text-accent"
                   : "text-textMuted hover:text-textPrimary"
@@ -323,7 +330,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab("transcription")}
-              className={`px-2.5 py-1 rounded font-semibold transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer ${
                 activeTab === "transcription"
                   ? "bg-accent/15 text-accent"
                   : "text-textMuted hover:text-textPrimary"
@@ -340,7 +347,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab("translation")}
-              className={`px-2.5 py-1 rounded font-semibold transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer ${
                 activeTab === "translation"
                   ? "bg-accent/15 text-accent"
                   : "text-textMuted hover:text-textPrimary"
@@ -357,7 +364,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab("dubbing")}
-              className={`px-2.5 py-1 rounded font-semibold transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer ${
                 activeTab === "dubbing"
                   ? "bg-accent/15 text-accent"
                   : "text-textMuted hover:text-textPrimary"
@@ -366,6 +373,23 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
               <span className="flex items-center gap-1.5">
                 <Film className="w-3.5 h-3.5" />
                 <span>Lồng tiếng</span>
+              </span>
+            </button>
+          )}
+
+          {job.selectedTasks.some((t) => t === "tts" || t === "dialogue" || t === "dubbing") && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("text")}
+              className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer ${
+                activeTab === "text"
+                  ? "bg-accent/15 text-accent"
+                  : "text-textMuted hover:text-textPrimary"
+              }`}
+            >
+              <span className="flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5" />
+                <span>Văn bản</span>
               </span>
             </button>
           )}
@@ -2204,6 +2228,22 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
               </div>
             );
           })()}
+
+          {/* TAB: VĂN BẢN SETTINGS */}
+          {activeTab === "text" && (
+            <BatchTextConfigPanel
+              compact
+              value={configOverrides.text || getDefaultTextSnapshot()}
+              onChange={(nextText) =>
+                setConfigOverrides((prev) => ({
+                  ...prev,
+                  text: nextText,
+                }))
+              }
+              onOpenPronunciationManager={() => setIsPronunciationModalOpen(true)}
+              pronunciationRefreshKey={pronunciationVersion}
+            />
+          )}
         </div>
 
         {/* Drawer Footer */}
@@ -2240,5 +2280,13 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
         </div>
       </div>
     </div>
+
+    <PronunciationManagerModal
+      isOpen={isPronunciationModalOpen}
+      onClose={() => setIsPronunciationModalOpen(false)}
+      projectId="current"
+      onRulesUpdated={() => setPronunciationVersion((v) => v + 1)}
+    />
+    </>
   );
 };

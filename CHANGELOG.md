@@ -2,6 +2,13 @@
 
 All notable changes to **VoxLab** are documented in this file.
 
+## [1.0.10] — 2026-12-14
+
+### Fixed & Improved
+- **Cấu hình Chuẩn hóa Văn bản & Quy tắc Phát âm cho Xử lý Hàng loạt (`Batch Text Config`)**:
+  - Bổ sung bảng cấu hình chuẩn hóa văn bản theo nhóm (`normalizationGroups`) và công tắc quy tắc phát âm (`applyPronunciationRules`) vào cả **Cài đặt mặc định toàn cục** (`GlobalDefaultsModal`) lẫn **Cấu hình riêng từng tệp** (`PerFileConfigDrawer`), hỗ trợ mở trực tiếp cửa sổ **Quản lý Phát âm** (`PronunciationManagerModal`, `z-[60]`).
+  - Đồng bộ trọn vẹn snapshot `tasks.text` vào `configSnapshotResolver`, `configDiffResolver` (tự động đánh dấu làm mới riêng các tác vụ giọng nói khi thay đổi cấu hình văn bản), `batchWorkspaceSync`, các executor (`ttsExecutor`, `dialogueExecutor`, `dubbingExecutor`) và bộ tổng hợp trực tuyến (`edgeProvider`, `googleProvider`).
+
 ## [1.0.9] — 2026-12-14
 
 ### Fixed & Improved

@@ -10,8 +10,15 @@ import {
   BatchTaskConfigMap,
   BatchJobOutputSnapshot,
   BatchEffectiveConfigSnapshot,
+  BatchTextSnapshot,
 } from "../../types/batch";
 import { loadSubtitleSettings } from "../subtitle/profiles";
+import type { NormalizerGroupId } from "../normalizer/types";
+import {
+  getDefaultEnabledGroupIds,
+  getAllGroupIds,
+  loadSavedGroupIds,
+} from "../normalizer/engine";
 
 /**
  * Creates default fallback snapshots if global defaults are missing a task
@@ -54,7 +61,101 @@ export function getDefaultTaskConfigMap(): BatchTaskConfigMap {
       speedMultiplier: 1.0,
       turnPauseSec: 0.3,
     },
+    text: getDefaultTextSnapshot(),
   };
+}
+
+export const BATCH_GLOBAL_TEXT_STORAGE_KEY = "voxlab_batch_text_settings";
+
+export function getDefaultTextSnapshot(): BatchTextSnapshot {
+  return {
+    normalizationGroups: getDefaultEnabledGroupIds(),
+    applyPronunciationRules: true,
+  };
+}
+
+function sanitizeTextSnapshot(
+  candidate: Partial<BatchTextSnapshot> | undefined,
+  fallbackGroups: NormalizerGroupId[] = getDefaultEnabledGroupIds()
+): BatchTextSnapshot {
+  const validIds = new Set<NormalizerGroupId>(getAllGroupIds());
+  const groups = Array.isArray(candidate?.normalizationGroups)
+    ? candidate.normalizationGroups.filter((id): id is NormalizerGroupId => validIds.has(id))
+    : [...fallbackGroups];
+  const applyPronunciationRules =
+    typeof candidate?.applyPronunciationRules === "boolean"
+      ? candidate.applyPronunciationRules
+      : true;
+  return {
+    normalizationGroups: [...groups],
+    applyPronunciationRules,
+  };
+}
+
+function mergeTextSnapshot(
+  base: BatchTextSnapshot,
+  ...patches: Array<Partial<BatchTextSnapshot> | undefined>
+): BatchTextSnapshot {
+  let current: BatchTextSnapshot = {
+    normalizationGroups: [...base.normalizationGroups],
+    applyPronunciationRules: base.applyPronunciationRules !== false,
+  };
+  for (const patch of patches) {
+    if (!patch) continue;
+    current = {
+      normalizationGroups: Array.isArray(patch.normalizationGroups)
+        ? [...patch.normalizationGroups]
+        : [...current.normalizationGroups],
+      applyPronunciationRules:
+        typeof patch.applyPronunciationRules === "boolean"
+          ? patch.applyPronunciationRules
+          : current.applyPronunciationRules,
+    };
+  }
+  return current;
+}
+
+export function loadBatchGlobalTextSettings(): BatchTextSnapshot {
+  try {
+    const storage =
+      typeof window !== "undefined" && window.localStorage
+        ? window.localStorage
+        : typeof globalThis !== "undefined" && (globalThis as { localStorage?: Storage }).localStorage
+        ? (globalThis as { localStorage?: Storage }).localStorage ?? null
+        : null;
+    if (!storage) {
+      return { normalizationGroups: loadSavedGroupIds(), applyPronunciationRules: true };
+    }
+    const raw = storage.getItem(BATCH_GLOBAL_TEXT_STORAGE_KEY);
+    if (!raw) {
+      return { normalizationGroups: loadSavedGroupIds(), applyPronunciationRules: true };
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return sanitizeTextSnapshot(parsed as Partial<BatchTextSnapshot>, loadSavedGroupIds());
+    }
+  } catch {
+    // Fallback to workspace saved groups
+  }
+  return { normalizationGroups: loadSavedGroupIds(), applyPronunciationRules: true };
+}
+
+export function saveBatchGlobalTextSettings(settings: BatchTextSnapshot): void {
+  try {
+    const storage =
+      typeof window !== "undefined" && window.localStorage
+        ? window.localStorage
+        : typeof globalThis !== "undefined" && (globalThis as { localStorage?: Storage }).localStorage
+        ? (globalThis as { localStorage?: Storage }).localStorage ?? null
+        : null;
+    if (!storage) return;
+    storage.setItem(
+      BATCH_GLOBAL_TEXT_STORAGE_KEY,
+      JSON.stringify(sanitizeTextSnapshot(settings))
+    );
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
 }
 
 export function getDefaultOutputSnapshot(): BatchJobOutputSnapshot {
@@ -221,6 +322,11 @@ export function resolveEffectiveConfig(
       ...(globalDefaults.dubbing || {}),
       ...(jobOverrides.dubbing || {}),
     },
+    text: mergeTextSnapshot(
+      baseDefaults.text!,
+      globalDefaults.text,
+      jobOverrides.text
+    ),
   };
 
   // Merge Output Configuration
@@ -315,6 +421,7 @@ export function resolveJobOwnedEffectiveConfig(
       ...baseDefaults.dubbing!,
       ...(overrides.dubbing || {}),
     },
+    text: mergeTextSnapshot(baseDefaults.text!, overrides.text),
   };
 
   const output: BatchJobOutputSnapshot = {
@@ -358,6 +465,9 @@ export function getJobWorkingConfig(
     dubbing: snap.tasks.dubbing
       ? { ...snap.tasks.dubbing, ...(overrides.dubbing || {}) }
       : { ...baseDefaults.dubbing!, ...(overrides.dubbing || {}) },
+    text: snap.tasks.text
+      ? mergeTextSnapshot(snap.tasks.text, overrides.text)
+      : mergeTextSnapshot(baseDefaults.text!, overrides.text),
   };
 
   return sanitizeConfigObject({
@@ -433,6 +543,12 @@ export function applyGlobalDefaultsToJobs(
       dubbing: newDefaults.dubbing
         ? { ...newDefaults.dubbing }
         : job.configOverrides.dubbing,
+      text: newDefaults.text
+        ? {
+            normalizationGroups: [...newDefaults.text.normalizationGroups],
+            applyPronunciationRules: newDefaults.text.applyPronunciationRules !== false,
+          }
+        : job.configOverrides.text,
     };
 
     const updatedOutput: BatchJobOutputSnapshot = newOutput

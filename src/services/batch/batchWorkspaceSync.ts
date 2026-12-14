@@ -24,6 +24,7 @@ import {
   resolveBatchModelForVoiceProfile,
   resolveBatchWhisperModelId,
 } from "./batchModelResolver";
+import { loadBatchGlobalTextSettings } from "./configSnapshotResolver";
 
 function getSafeLocalStorage(): Storage | null {
   try {
@@ -311,5 +312,20 @@ export function hydrateBatchGlobalDefaultsFromWorkspaces(
       speedMultiplier: existingDub?.speedMultiplier ?? 1.0,
       turnPauseSec: existingDub?.turnPauseSec ?? 0.3,
     },
+    text: (() => {
+      const storedText = loadBatchGlobalTextSettings();
+      if (existing.text) {
+        return {
+          normalizationGroups: Array.isArray(existing.text.normalizationGroups)
+            ? [...existing.text.normalizationGroups]
+            : [...storedText.normalizationGroups],
+          applyPronunciationRules:
+            typeof existing.text.applyPronunciationRules === "boolean"
+              ? existing.text.applyPronunciationRules
+              : storedText.applyPronunciationRules !== false,
+        };
+      }
+      return storedText;
+    })(),
   };
 }

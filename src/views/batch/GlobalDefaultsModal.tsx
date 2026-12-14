@@ -19,6 +19,7 @@ import {
   Sliders,
   Settings2,
   Zap,
+  FileText,
 } from "lucide-react";
 import {
   BatchTaskConfigMap,
@@ -67,6 +68,8 @@ import {
   DEFAULT_TTS_SETTINGS,
 } from "../../components/inspector/TtsInspector";
 import { VoiceSelectionModal } from "../../components/modals/VoiceSelectionModal";
+import { PronunciationManagerModal } from "../../components/modals/PronunciationManagerModal";
+import { BatchTextConfigPanel } from "./BatchTextConfigPanel";
 import { CountryFlag } from "../../components/common/CountryFlag";
 import {
   getVoiceLanguageInfo,
@@ -79,6 +82,8 @@ import { reconcileCloneVoicesWithProfiles } from "../../services/ai/cloneVoiceRe
 import {
   loadBatchGlobalOutputSettings,
   saveBatchGlobalOutputSettings,
+  getDefaultTextSnapshot,
+  saveBatchGlobalTextSettings,
 } from "../../services/batch/configSnapshotResolver";
 import { isTauriRuntime } from "../../services/ai/tauriBackend";
 
@@ -217,7 +222,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
   const { t, lang } = useI18n();
 
   const [activeTab, setActiveTab] = useState<
-    "general" | "tts" | "dialogue" | "transcription" | "translation" | "dubbing"
+    "general" | "tts" | "dialogue" | "transcription" | "translation" | "dubbing" | "text"
   >("general");
 
   const [voices, setVoices] = useState<VoiceProfile[]>(loadAvailableVoices);
@@ -227,6 +232,8 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
   const [isDubbingVoiceModalOpen, setIsDubbingVoiceModalOpen] = useState(false);
   const [isDubbingPausesOpen, setIsDubbingPausesOpen] = useState(false);
   const [isDubbingAdvancedOpen, setIsDubbingAdvancedOpen] = useState(false);
+  const [isPronunciationModalOpen, setIsPronunciationModalOpen] = useState(false);
+  const [pronunciationVersion, setPronunciationVersion] = useState(0);
   const [recommendedAsrModel, setRecommendedAsrModel] = useState<string>("large-v3-turbo");
 
   useEffect(() => {
@@ -302,11 +309,13 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
 
   const handleSaveDefault = () => {
     saveBatchGlobalOutputSettings(localOutput);
+    saveBatchGlobalTextSettings(localDefaults.text || getDefaultTextSnapshot());
     onSaveDefaults(localDefaults, localOutput);
     onClose();
   };
 
   return (
+    <>
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="w-full max-w-[780px] h-[640px] max-h-[90vh] bg-panel rounded-2xl border border-borderDefault shadow-2xl flex flex-col overflow-hidden select-none">
         {/* Modal Header */}
@@ -331,7 +340,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab("general")}
-            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
+            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer ${
               activeTab === "general"
                 ? "border-accent text-accent"
                 : "border-transparent text-textMuted hover:text-textPrimary"
@@ -344,7 +353,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab("tts")}
-            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
+            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer ${
               activeTab === "tts"
                 ? "border-accent text-accent"
                 : "border-transparent text-textMuted hover:text-textPrimary"
@@ -357,7 +366,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab("dialogue")}
-            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
+            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer ${
               activeTab === "dialogue"
                 ? "border-accent text-accent"
                 : "border-transparent text-textMuted hover:text-textPrimary"
@@ -370,7 +379,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab("transcription")}
-            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
+            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer ${
               activeTab === "transcription"
                 ? "border-accent text-accent"
                 : "border-transparent text-textMuted hover:text-textPrimary"
@@ -383,7 +392,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab("translation")}
-            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
+            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer ${
               activeTab === "translation"
                 ? "border-accent text-accent"
                 : "border-transparent text-textMuted hover:text-textPrimary"
@@ -396,7 +405,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab("dubbing")}
-            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
+            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer ${
               activeTab === "dubbing"
                 ? "border-accent text-accent"
                 : "border-transparent text-textMuted hover:text-textPrimary"
@@ -404,6 +413,19 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
           >
             <Film className="w-3.5 h-3.5" />
             <span>Lồng tiếng</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("text")}
+            className={`py-2.5 border-b-2 font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer ${
+              activeTab === "text"
+                ? "border-accent text-accent"
+                : "border-transparent text-textMuted hover:text-textPrimary"
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Văn bản</span>
           </button>
         </div>
 
@@ -2251,6 +2273,21 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
               </div>
             );
           })()}
+
+          {/* TAB 7: VĂN BẢN (Chuẩn hóa văn bản & Phát âm tùy chỉnh) */}
+          {activeTab === "text" && (
+            <BatchTextConfigPanel
+              value={localDefaults.text || getDefaultTextSnapshot()}
+              onChange={(nextText) =>
+                setLocalDefaults((prev) => ({
+                  ...prev,
+                  text: nextText,
+                }))
+              }
+              onOpenPronunciationManager={() => setIsPronunciationModalOpen(true)}
+              pronunciationRefreshKey={pronunciationVersion}
+            />
+          )}
         </div>
 
         {/* Modal Footer with Selection Scope Safeguard (AC-16) */}
@@ -2296,5 +2333,13 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
         </div>
       </div>
     </div>
+
+    <PronunciationManagerModal
+      isOpen={isPronunciationModalOpen}
+      onClose={() => setIsPronunciationModalOpen(false)}
+      projectId="current"
+      onRulesUpdated={() => setPronunciationVersion((v) => v + 1)}
+    />
+    </>
   );
 };

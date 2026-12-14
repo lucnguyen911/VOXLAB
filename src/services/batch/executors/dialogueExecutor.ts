@@ -41,6 +41,7 @@ import {
   resolveBatchWhisperModelId,
 } from "../batchModelResolver";
 import { getEffectiveRules } from "../../pronunciation";
+import { normalizeText, getDefaultEnabledGroupIds } from "../../normalizer/engine";
 import {
   validateChunkAudioQuality,
   countChunkQualityIssues,
@@ -119,7 +120,24 @@ export class DialogueExecutor {
     const speed = dialogueSnapshot?.speed;
     const pitch = dialogueSnapshot?.pitch;
     const volume = dialogueSnapshot?.volume;
-    const effectiveRules = getEffectiveRules("dialogue");
+    const textSnapshot =
+      job.effectiveConfigSnapshot?.tasks.text || job.configOverrides.text;
+    const enabledGroupIds = Array.isArray(textSnapshot?.normalizationGroups)
+      ? textSnapshot.normalizationGroups
+      : getDefaultEnabledGroupIds();
+    const applyPronunciationRules = textSnapshot?.applyPronunciationRules !== false;
+    const effectiveRules = applyPronunciationRules ? getEffectiveRules("dialogue") : [];
+    if (enabledGroupIds.length > 0) {
+      for (const seg of parseResult.segments) {
+        const normalizedTurn = normalizeText(seg.cleanText, enabledGroupIds, {
+          pronunciationRules: effectiveRules,
+          projectId: "dialogue",
+        }).normalizedText.trim();
+        if (normalizedTurn) {
+          seg.cleanText = normalizedTurn;
+        }
+      }
+    }
     const fail = (progressPct: number, error: string): BatchStepResult => ({
       task: "dialogue",
       status: "failed",
@@ -181,6 +199,7 @@ export class DialogueExecutor {
             text: seg.cleanText,
             outputPath,
             ...(speed !== undefined ? { speed } : {}),
+            pronunciationRules: effectiveRules,
           });
         } else if (target.isEdgeVoice) {
           r = await edgeTtsProvider.synthesize({
@@ -190,6 +209,7 @@ export class DialogueExecutor {
             ...(speed !== undefined ? { speed } : {}),
             ...(pitch !== undefined ? { pitch } : {}),
             ...(volume !== undefined ? { volume: volume > 2 ? volume / 100 : volume } : {}),
+            pronunciationRules: effectiveRules,
           });
         } else {
           r = await ai.synthesize({
@@ -360,6 +380,7 @@ export class DialogueExecutor {
                   text: seg.cleanText,
                   outputPath: retryOutputPath,
                   ...(speed !== undefined ? { speed } : {}),
+                  pronunciationRules: effectiveRules,
                 });
               } else if (target.isEdgeVoice) {
                 r = await edgeTtsProvider.synthesize({
@@ -371,6 +392,7 @@ export class DialogueExecutor {
                   ...(volume !== undefined
                     ? { volume: volume > 2 ? volume / 100 : volume }
                     : {}),
+                  pronunciationRules: effectiveRules,
                 });
               } else {
                 r = await ai.synthesize({

@@ -5,6 +5,7 @@
  */
 
 import type { AudioQualityReview } from "./ui";
+import type { NormalizerGroupId } from "../services/normalizer/types";
 
 // 1. Task Types & Matrix
 export type BatchTaskType = "tts" | "dialogue" | "transcription" | "translation" | "dubbing";
@@ -213,12 +214,18 @@ export interface BatchDubbingSnapshot {
   turnPauseSec: number;
 }
 
+export interface BatchTextSnapshot {
+  normalizationGroups: NormalizerGroupId[];
+  applyPronunciationRules?: boolean;
+}
+
 export interface BatchTaskConfigMap {
   tts?: BatchTtsSnapshot;
   dialogue?: BatchDialogueSnapshot;
   transcription?: BatchTranscriptionSnapshot;
   translation?: BatchTranslationSnapshot;
   dubbing?: BatchDubbingSnapshot;
+  text?: BatchTextSnapshot;
 }
 
 export type BatchCollisionPolicy = "auto_rename" | "overwrite" | "skip";

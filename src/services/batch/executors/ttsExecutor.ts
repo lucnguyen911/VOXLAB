@@ -93,13 +93,24 @@ export class TtsExecutor {
     }
 
     // 2. Normalization (safe text cleanup; preserve explicit \n\n paragraph boundaries for Smart Chunking)
-    const enabledGroupIds = getDefaultEnabledGroupIds();
+    const textSnapshot =
+      job.effectiveConfigSnapshot?.tasks.text || job.configOverrides.text;
+    const enabledGroupIds = Array.isArray(textSnapshot?.normalizationGroups)
+      ? textSnapshot.normalizationGroups
+      : getDefaultEnabledGroupIds();
+    const applyPronunciationRules = textSnapshot?.applyPronunciationRules !== false;
+    const effectiveRules = applyPronunciationRules ? getEffectiveRules() : [];
     const normalizedText = rawText
       .split(/\r?\n\s*\r?\n/)
-      .map((para) => normalizeText(para, enabledGroupIds).normalizedText.trim())
+      .map((para) =>
+        enabledGroupIds.length > 0
+          ? normalizeText(para, enabledGroupIds, {
+              pronunciationRules: effectiveRules,
+            }).normalizedText.trim()
+          : para.trim()
+      )
       .filter((para) => para.length > 0)
       .join("\n\n");
-    const effectiveRules = getEffectiveRules();
 
     // 3. Smart Chunking with pauses
     const chunks: ChunkItem[] = splitScriptWithPauses(normalizedText, TTS_SMART_CHUNK_OPTIONS);
@@ -183,6 +194,7 @@ export class TtsExecutor {
             text: chunk.text,
             outputPath,
             speed,
+            pronunciationRules: effectiveRules,
           });
         } else if (isEdgeVoice) {
           r = await edgeTtsProvider.synthesize({
@@ -190,6 +202,7 @@ export class TtsExecutor {
             text: chunk.text,
             outputPath,
             speed,
+            pronunciationRules: effectiveRules,
           });
         } else {
           r = await ai.synthesize({
@@ -347,6 +360,7 @@ export class TtsExecutor {
                   text: chunk.text,
                   outputPath: retryOutputPath,
                   speed,
+                  pronunciationRules: effectiveRules,
                 });
               } else if (isEdgeVoice) {
                 r = await edgeTtsProvider.synthesize({
@@ -354,6 +368,7 @@ export class TtsExecutor {
                   text: chunk.text,
                   outputPath: retryOutputPath,
                   speed,
+                  pronunciationRules: effectiveRules,
                 });
               } else {
                 r = await ai.synthesize({
