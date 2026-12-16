@@ -17,6 +17,8 @@ export interface SynthesisCoreOptions {
   punctuationPauses?: PunctuationPauses;
   asrModelId?: string;
   advancedSettings?: Record<string, unknown>;
+  deferPauseShaping?: boolean;
+  skipBlobRead?: boolean;
   onProgress?: (pct: number, stage: string) => void;
 }
 
@@ -29,6 +31,7 @@ export interface SynthesisCoreResult {
   pronunciationMapping: PronunciationMappingEntry[];
   leadingSilenceMs?: number;
   trailingSilenceMs?: number;
+  majorPunctuationSplit?: boolean;
 }
 
 /**
@@ -41,6 +44,118 @@ export interface SynthesisCoreResult {
  * Strictly preserves `sourceText` while sending normalized `spokenText` and `pronunciationRules`
  * to the underlying synthesis engine.
  */
+export async function synthesizeSpeechBatchCore(
+  items: Array<{ id: string; text: string }>,
+  snapshot: EffectiveVoiceSnapshot,
+  options: SynthesisCoreOptions = {}
+): Promise<SynthesisCoreResult[]> {
+  if (items.length === 0) return [];
+  if (items.length === 1 || (snapshot.provider !== "local" && snapshot.provider !== "clone")) {
+    const seq: SynthesisCoreResult[] = [];
+    for (const it of items) {
+      seq.push(
+        await synthesizeSpeechCore(it.text, snapshot, {
+          ...options,
+          id: it.id,
+        })
+      );
+    }
+    return seq;
+  }
+
+  const ai = await getSharedAiServices();
+  if (!ai) {
+    throw new Error("Local AI runtime chưa khởi tạo.");
+  }
+
+  const scope = options.scope || "tts";
+  const projectId = options.projectId || (scope === "dialogue" ? "dialogue" : "current");
+  const effectiveRules = options.pronunciationRules ?? getEffectiveRules(projectId);
+  const stamp = Date.now();
+
+  const preparedItems = await Promise.all(
+    items.map(async (it, idx) => {
+      const safeId = (it.id || `chunk_${stamp}_${idx}`).replace(/[^\w-]/g, "_");
+      const prepared = prepareSpokenText(it.text, {
+        rules: effectiveRules,
+        engine: snapshot.modelId || snapshot.provider,
+      });
+      const outputPath = await ai.scratchPath(scope, `${safeId}_${stamp}_${idx}.wav`);
+      return { it, prepared, outputPath };
+    })
+  );
+
+  const reqs = preparedItems.map(({ it, outputPath }) => ({
+    model: snapshot.modelId || snapshot.engine || "omnivoice",
+    voiceId: snapshot.voiceId,
+    text: it.text,
+    outputPath,
+    speed: snapshot.speed,
+    advancedSettings: options.advancedSettings,
+    pronunciationRules: effectiveRules,
+    punctuationPauses: options.punctuationPauses,
+    projectId,
+  }));
+
+  const batchRes = await ai.synthesizeBatch(reqs, options.onProgress);
+  const out: SynthesisCoreResult[] = [];
+
+  for (let i = 0; i < preparedItems.length; i++) {
+    const { it, prepared, outputPath } = preparedItems[i];
+    const res = batchRes[i];
+    let durationSec = res.durationSec;
+    const finalOutputPath = res.outputPath || outputPath;
+    const spokenText = res.spokenText || prepared.spokenText;
+    const pronunciationMapping = res.pronunciationMapping || prepared.pronunciationMapping;
+    let leadingSilenceMs = res.leadingSilenceMs;
+    let trailingSilenceMs = res.trailingSilenceMs;
+    const majorPunctuationSplit = Boolean(res.majorPunctuationSplit);
+
+    if (options.punctuationPauses && !options.deferPauseShaping) {
+      const trimmed = it.text.trim();
+      const innerText = trimmed.length > 2 ? trimmed.slice(0, -1) : "";
+      const needsTier2Shaping = majorPunctuationSplit
+        ? /[,，、:;：；]/.test(innerText)
+        : /[,.;:!?…，、。；：！？]/.test(innerText);
+      if (needsTier2Shaping) {
+        try {
+          const shaped = await ai.enforcePunctuationPauses({
+            audioPath: finalOutputPath,
+            text: it.text,
+            punctuationPauses: options.punctuationPauses,
+            language: snapshot.language,
+            speed: snapshot.speed,
+            majorAlreadySplit: majorPunctuationSplit,
+            asrModelId: options.asrModelId,
+          });
+          if (shaped && typeof shaped.durationSec === "number" && shaped.durationSec > 0) {
+            durationSec = shaped.durationSec;
+            if (typeof shaped.leadingSilenceMs === "number") leadingSilenceMs = shaped.leadingSilenceMs;
+            if (typeof shaped.trailingSilenceMs === "number") trailingSilenceMs = shaped.trailingSilenceMs;
+          }
+        } catch (shapeErr) {
+          console.warn("[synthesizeSpeechBatchCore] Punctuation pause shaping skipped:", shapeErr);
+        }
+      }
+    }
+
+    const blobUrl = options.skipBlobRead ? "" : await readAudioFileBlobUrl(finalOutputPath);
+    out.push({
+      durationSec,
+      outputPath: finalOutputPath,
+      blobUrl,
+      sourceText: it.text,
+      spokenText,
+      pronunciationMapping,
+      ...(leadingSilenceMs !== undefined ? { leadingSilenceMs } : {}),
+      ...(trailingSilenceMs !== undefined ? { trailingSilenceMs } : {}),
+      ...(majorPunctuationSplit ? { majorPunctuationSplit } : {}),
+    });
+  }
+
+  return out;
+}
+
 export async function synthesizeSpeechCore(
   text: string,
   snapshot: EffectiveVoiceSnapshot,
@@ -119,7 +234,7 @@ export async function synthesizeSpeechCore(
     throw new Error(`Provider "${snapshot.provider}" chưa được hỗ trợ để tạo audio.`);
   }
 
-  if (ai && options.punctuationPauses) {
+  if (ai && options.punctuationPauses && !options.deferPauseShaping) {
     const trimmed = text.trim();
     const innerText = trimmed.length > 2 ? trimmed.slice(0, -1) : "";
     const needsTier2Shaping = majorPunctuationSplit
@@ -147,7 +262,7 @@ export async function synthesizeSpeechCore(
     }
   }
 
-  const blobUrl = await readAudioFileBlobUrl(finalOutputPath);
+  const blobUrl = options.skipBlobRead ? "" : await readAudioFileBlobUrl(finalOutputPath);
   return {
     durationSec,
     outputPath: finalOutputPath,
@@ -157,6 +272,7 @@ export async function synthesizeSpeechCore(
     pronunciationMapping,
     ...(leadingSilenceMs !== undefined ? { leadingSilenceMs } : {}),
     ...(trailingSilenceMs !== undefined ? { trailingSilenceMs } : {}),
+    ...(majorPunctuationSplit ? { majorPunctuationSplit } : {}),
   };
 }
 

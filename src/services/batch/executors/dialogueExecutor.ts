@@ -18,6 +18,7 @@ import {
   DEFAULT_DIALOGUE_SETTINGS,
 } from "../../../types/dialogue";
 import { parseDialogueScript } from "../../dialogue/parser";
+import { groupIndicesByKey } from "../../dialogue/engineGrouping";
 import {
   calculateDialogueTimeline,
   resolveTurnPauseRange,
@@ -32,7 +33,7 @@ import {
 } from "../outputResolver";
 import { AiError } from "../../ai/types";
 import type { LocalAiServices } from "../../ai/localAiServices";
-import { concatPcmWavsFast } from "../batchRuntime";
+import { concatPcmWavsFast, runBoundedPool } from "../batchRuntime";
 import { getEngineAdvancedSettings } from "../../ai/ttsAdvancedSettings";
 import { edgeTtsProvider } from "../../providers/edgeProvider";
 import { googleTranslateTtsProvider } from "../../providers/googleProvider";
@@ -43,7 +44,7 @@ import {
 import { getEffectiveRules } from "../../pronunciation";
 import { normalizeText, getDefaultEnabledGroupIds } from "../../normalizer/engine";
 import {
-  validateChunkAudioQuality,
+  shapeAndValidateChunkAudioQuality,
   countChunkQualityIssues,
 } from "../../audio/qualityValidator";
 
@@ -162,10 +163,12 @@ export class DialogueExecutor {
     // 4. Synthesize character audio segments (validate every voice first: no silent fallback)
     const segments: DialogueSegment[] = parseResult.segments;
     const totalSegments = segments.length;
+    let allOnlineVoices = totalSegments > 0;
     for (const seg of segments) {
       seg.voiceId = characterVoices[seg.characterName] || defaultVoice;
       const target = resolveBatchVoiceTarget(String(seg.voiceId), model);
       if (!target.isOnlineVoice) {
+        allOnlineVoices = false;
         try {
           ai.resolveEngine(target.model, seg.voiceId, seg.cleanText);
         } catch (e) {
@@ -175,125 +178,122 @@ export class DialogueExecutor {
     }
 
     const scratchScope = `dlg-${job.id}`.replace(/[^\w-]/g, "_");
-    const segmentPaths: string[] = [];
-    for (let i = 0; i < totalSegments; i++) {
-      if (isCancelled?.()) return cancelled(Math.floor(15 + (i / totalSegments) * 55));
-      const seg = segments[i];
-      try {
-        const vId = String(seg.voiceId || defaultVoice);
-        const target = resolveBatchVoiceTarget(vId, model);
-        const outputPath = await ai.scratchPath(
-          scratchScope,
-          `turn_${String(i + 1).padStart(4, "0")}.${target.audioExt}`
-        );
-        let r: {
-          durationSec: number;
-          outputPath: string;
-          leadingSilenceMs?: number;
-          trailingSilenceMs?: number;
-          majorPunctuationSplit?: boolean;
-        };
-        if (target.isGoogleVoice) {
-          r = await googleTranslateTtsProvider.synthesize({
-            voiceId: vId,
-            text: seg.cleanText,
-            outputPath,
-            ...(speed !== undefined ? { speed } : {}),
-            pronunciationRules: effectiveRules,
-          });
-        } else if (target.isEdgeVoice) {
-          r = await edgeTtsProvider.synthesize({
-            voiceId: vId,
-            text: seg.cleanText,
-            outputPath,
-            ...(speed !== undefined ? { speed } : {}),
-            ...(pitch !== undefined ? { pitch } : {}),
-            ...(volume !== undefined ? { volume: volume > 2 ? volume / 100 : volume } : {}),
-            pronunciationRules: effectiveRules,
-          });
-        } else {
-          r = await ai.synthesize({
-            model: target.model,
-            voiceId: vId,
-            text: seg.cleanText,
-            outputPath,
-            ...(speed !== undefined ? { speed } : {}),
-            advancedSettings: getEngineAdvancedSettings(target.model),
-            pronunciationRules: effectiveRules,
-            punctuationPauses: dialogueSnapshot?.pauses,
-            projectId: "dialogue",
-          });
-        }
-        seg.durationSec = r.durationSec; // real duration → speaker timeline + subtitles
-        seg.audioFilePath = r.outputPath;
-        if (typeof r.leadingSilenceMs === "number") seg.leadingSilenceSec = r.leadingSilenceMs / 1000;
-        if (typeof r.trailingSilenceMs === "number") seg.trailingSilenceSec = r.trailingSilenceMs / 1000;
-        (seg as DialogueSegment & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit = Boolean(
-          r.majorPunctuationSplit
-        );
-        seg.status = "ready";
-        segmentPaths.push(r.outputPath);
-      } catch (e) {
-        const err = AiError.from(e);
-        if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(Math.floor(15 + (i / totalSegments) * 50));
-        return fail(Math.floor(15 + (i / totalSegments) * 50),
-          `Lỗi tạo giọng (${seg.characterName}) lượt ${i + 1}/${totalSegments}: ${err.message}`);
-      }
-
-      const pct = Math.floor(15 + ((i + 1) / totalSegments) * 50);
-      onProgress?.(
-        pct,
-        `Đang tạo giọng thoại (${seg.characterName}): lượt ${i + 1}/${totalSegments}...`
+    const segmentPaths: string[] = new Array(totalSegments);
+    const dialogueConcurrency = allOnlineVoices ? 3 : 1;
+    const execIndices = allOnlineVoices
+      ? segments.map((_, idx) => idx)
+      : groupIndicesByKey(segments, (seg) => {
+          const vId = String(seg.voiceId || defaultVoice);
+          const t = resolveBatchVoiceTarget(vId, model);
+          return t.isOnlineVoice ? "online" : `local:${t.model}`;
+        });
+    let completedTurns = 0;
+    try {
+      const dlgRun = await runBoundedPool(
+        execIndices,
+        dialogueConcurrency,
+        async (origIdx) => {
+          const seg = segments[origIdx];
+          const vId = String(seg.voiceId || defaultVoice);
+          const target = resolveBatchVoiceTarget(vId, model);
+          const outputPath = await ai.scratchPath(
+            scratchScope,
+            `turn_${String(origIdx + 1).padStart(4, "0")}.${target.audioExt}`
+          );
+          let r: {
+            durationSec: number;
+            outputPath: string;
+            leadingSilenceMs?: number;
+            trailingSilenceMs?: number;
+            majorPunctuationSplit?: boolean;
+          };
+          if (target.isGoogleVoice) {
+            r = await googleTranslateTtsProvider.synthesize({
+              voiceId: vId,
+              text: seg.cleanText,
+              outputPath,
+              ...(speed !== undefined ? { speed } : {}),
+              pronunciationRules: effectiveRules,
+            });
+          } else if (target.isEdgeVoice) {
+            r = await edgeTtsProvider.synthesize({
+              voiceId: vId,
+              text: seg.cleanText,
+              outputPath,
+              ...(speed !== undefined ? { speed } : {}),
+              ...(pitch !== undefined ? { pitch } : {}),
+              ...(volume !== undefined ? { volume: volume > 2 ? volume / 100 : volume } : {}),
+              pronunciationRules: effectiveRules,
+            });
+          } else {
+            r = await ai.synthesize({
+              model: target.model,
+              voiceId: vId,
+              text: seg.cleanText,
+              outputPath,
+              ...(speed !== undefined ? { speed } : {}),
+              advancedSettings: getEngineAdvancedSettings(target.model),
+              pronunciationRules: effectiveRules,
+              punctuationPauses: dialogueSnapshot?.pauses,
+              projectId: "dialogue",
+            });
+          }
+          seg.durationSec = r.durationSec; // real duration → speaker timeline + subtitles
+          seg.audioFilePath = r.outputPath;
+          if (typeof r.leadingSilenceMs === "number") seg.leadingSilenceSec = r.leadingSilenceMs / 1000;
+          if (typeof r.trailingSilenceMs === "number") seg.trailingSilenceSec = r.trailingSilenceMs / 1000;
+          (seg as DialogueSegment & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit = Boolean(
+            r.majorPunctuationSplit
+          );
+          seg.status = "ready";
+          segmentPaths[origIdx] = r.outputPath;
+          completedTurns += 1;
+          const pct = Math.floor(15 + (completedTurns / totalSegments) * 50);
+          onProgress?.(
+            pct,
+            `Đang tạo giọng thoại (${seg.characterName}): lượt ${completedTurns}/${totalSegments}...`
+          );
+        },
+        { isCancelled, waitIfPaused }
       );
-      if (i + 1 < totalSegments) {
-        await waitIfPaused?.();
-        if (isCancelled?.()) return cancelled(pct);
+      if (dlgRun.cancelled) {
+        return cancelled(Math.floor(15 + (completedTurns / Math.max(1, totalSegments)) * 50));
       }
+    } catch (e) {
+      const err = AiError.from(e);
+      const curPct = Math.floor(15 + (completedTurns / Math.max(1, totalSegments)) * 50);
+      if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(curPct);
+      return fail(curPct, `Lỗi tạo giọng thoại lượt ${Math.min(totalSegments, completedTurns + 1)}/${totalSegments}: ${err.message}`);
     }
 
-    // 4b. Dedicated post-TTS Whisper quality validation pass (avoids TTS <-> ASR GPU model thrashing)
+    // 4b. Dedicated post-TTS Whisper pause-shaping & quality validation pass (avoids TTS <-> ASR GPU model thrashing)
     const transSnapshotForQc =
       job.effectiveConfigSnapshot?.tasks.transcription || job.configOverrides.transcription;
     const effectiveAsrModel = resolveBatchWhisperModelId(
       transSnapshotForQc?.whisperModel || loadSubtitleSettings().whisperModel
     );
-    const maybeShapeDialoguePauses = async (seg: DialogueSegment) => {
-      if (
-        !dialogueSnapshot?.pauses ||
-        !seg.audioFilePath ||
-        typeof ai.enforcePunctuationPauses !== "function"
-      ) {
-        return;
-      }
+    const runFusedDialogueShapeAndQc = async (seg: DialogueSegment) => {
       const majorSplit = Boolean(
         (seg as DialogueSegment & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit
       );
-      const inner = (seg.cleanText || seg.rawText).trim().slice(0, -1);
-      const needsShape = majorSplit
-        ? /[,，、:;：；]/.test(inner)
-        : /[,.;:!?…，、。；：！？]/.test(inner);
-      if (!needsShape) return;
-      try {
-        const shaped = await ai.enforcePunctuationPauses({
-          audioPath: seg.audioFilePath,
-          text: seg.cleanText || seg.rawText,
-          punctuationPauses: dialogueSnapshot.pauses,
-          speed,
-          majorAlreadySplit: majorSplit,
-          asrModelId: effectiveAsrModel,
-        });
-        if (shaped && typeof shaped.durationSec === "number" && shaped.durationSec > 0) {
-          seg.durationSec = shaped.durationSec;
-          if (typeof shaped.leadingSilenceMs === "number") {
-            seg.leadingSilenceSec = shaped.leadingSilenceMs / 1000;
-          }
-          if (typeof shaped.trailingSilenceMs === "number") {
-            seg.trailingSilenceSec = shaped.trailingSilenceMs / 1000;
-          }
-        }
-      } catch {
-        // Non-blocking: pause shaping failure must not abort batch dialogue synthesis
+      const fused = await shapeAndValidateChunkAudioQuality(seg, {
+        customAi: ai,
+        speed,
+        asrModelId: effectiveAsrModel,
+        projectId: "dialogue",
+        punctuationPauses: dialogueSnapshot?.pauses,
+        majorAlreadySplit: majorSplit,
+      });
+      if (typeof fused.durationSec === "number" && fused.durationSec > 0) {
+        seg.durationSec = fused.durationSec;
       }
+      if (typeof fused.leadingSilenceMs === "number") {
+        seg.leadingSilenceSec = fused.leadingSilenceMs / 1000;
+      }
+      if (typeof fused.trailingSilenceMs === "number") {
+        seg.trailingSilenceSec = fused.trailingSilenceMs / 1000;
+      }
+      seg.qualityReview = fused.review;
     };
 
     let retriesUsed = 0;
@@ -306,22 +306,19 @@ export class DialogueExecutor {
       for (let i = 0; i < segments.length; i++) {
         const seg = segments[i];
         if (isCancelled?.()) return cancelled(68);
-        await maybeShapeDialoguePauses(seg);
         try {
-          seg.qualityReview = await validateChunkAudioQuality(
-            seg,
-            undefined,
-            ai,
-            speed,
-            effectiveAsrModel,
-            "dialogue"
-          );
+          await runFusedDialogueShapeAndQc(seg);
         } catch {
           // Non-blocking: quality check failure must not abort batch synthesis
         }
+        const qcPct = Math.floor(68 + ((i + 1) / segments.length) * 6);
+        onProgress?.(
+          qcPct,
+          `Đang hậu kiểm Whisper: lượt ${i + 1}/${segments.length}...`
+        );
         if (i + 1 < segments.length) {
           await waitIfPaused?.();
-          if (isCancelled?.()) return cancelled(68);
+          if (isCancelled?.()) return cancelled(qcPct);
         }
       }
 
@@ -428,22 +425,19 @@ export class DialogueExecutor {
             72,
             `Đang hậu kiểm lại ${flaggedIndices.length} lượt thoại (Lần ${attempt}/${maxAutoRetries})...`
           );
-          for (const segIdx of flaggedIndices) {
+          for (let rIdx = 0; rIdx < flaggedIndices.length; rIdx++) {
             if (isCancelled?.()) return cancelled(72);
-            const seg = segments[segIdx];
-            await maybeShapeDialoguePauses(seg);
+            const seg = segments[flaggedIndices[rIdx]];
             try {
-              seg.qualityReview = await validateChunkAudioQuality(
-                seg,
-                undefined,
-                ai,
-                speed,
-                effectiveAsrModel,
-                "dialogue"
-              );
+              await runFusedDialogueShapeAndQc(seg);
             } catch {
               // Non-blocking
             }
+            const rPct = Math.floor(72 + ((rIdx + 1) / flaggedIndices.length) * 2);
+            onProgress?.(
+              rPct,
+              `Đang hậu kiểm lại (Lần ${attempt}/${maxAutoRetries}): ${rIdx + 1}/${flaggedIndices.length}...`
+            );
           }
         }
       }
@@ -490,13 +484,24 @@ export class DialogueExecutor {
 
     if (audioResolution.action !== "skip") {
       onProgress?.(75, "Đang ghép nối âm thanh hội thoại đa nhân vật...");
-      const concatInputs = assembly.timeline.map((entry, i) => ({
-        path: segmentPaths[i],
-        gapAfterMs: Math.round(entry.pauseAfterSec * 1000),
-      }));
+      const concatInputs = assembly.timeline.map((entry, i) => {
+        const gapMs = Math.round(entry.pauseAfterSec * 1000);
+        return {
+          path: segmentPaths[i],
+          gapAfterMs: gapMs,
+          ...(i < assembly.timeline.length - 1 ? { targetPauseMs: gapMs } : {}),
+        };
+      });
+      const needsPrecisionTrim = segments.some((seg, i) => {
+        if (i >= segments.length - 1) return false;
+        const targetMs = concatInputs[i]?.targetPauseMs;
+        if (typeof targetMs !== "number") return false;
+        const edgeMs = ((seg.trailingSilenceSec ?? 0) + (segments[i + 1]?.leadingSilenceSec ?? 0)) * 1000;
+        return edgeMs > targetMs + 30;
+      });
       try {
         const fastWav =
-          targetAudioFormat === "wav"
+          targetAudioFormat === "wav" && !needsPrecisionTrim
             ? await concatPcmWavsFast(concatInputs, audioResolution.resolvedPath)
             : null;
         if (fastWav) {

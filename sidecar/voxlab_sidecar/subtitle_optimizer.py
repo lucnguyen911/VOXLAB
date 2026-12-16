@@ -3925,7 +3925,11 @@ def generate_srt_from_master_audio(
     ctx: Any = None,
 ) -> Dict[str, Any]:
     """Full end-to-end ASR + YouTube Cinematic Subtitle pipeline for Master Audio."""
-    from .asr_engine import AsrLifecycleManager, canonicalize_whisper_model_id
+    from .asr_engine import (
+        AsrLifecycleManager,
+        canonicalize_whisper_model_id,
+        transcribe_with_optional_batching,
+    )
     from .audio_quality import resolve_script_language
 
     if not audio_path or not os.path.isfile(audio_path):
@@ -3955,8 +3959,10 @@ def generate_srt_from_master_audio(
         scale_factor = safe_speed if temp_slow_wav is not None else 1.0
 
         try:
-            segments_iter, info = model.transcribe(
+            segments_iter, info = transcribe_with_optional_batching(
+                model,
                 transcribe_path,
+                device=mgr.current_device,
                 language=whisper_lang,
                 word_timestamps=True,
                 beam_size=5,

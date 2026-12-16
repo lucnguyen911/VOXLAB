@@ -15,6 +15,7 @@ import { BatchJob, BatchStepResult, BatchTtsSnapshot, BatchQcChunkItem } from ".
 import { ChunkItem } from "../../../types/ui";
 import { normalizeText, getDefaultEnabledGroupIds } from "../../normalizer/engine";
 import { splitScriptWithPauses, TTS_SMART_CHUNK_OPTIONS } from "../../pause/chunker";
+import { getTargetPauseMs } from "../../pause/punctuationPause";
 import { computeChunkPausesMs } from "../../audio/masterExport";
 import {
   AssembledSegmentTiming,
@@ -28,7 +29,7 @@ import {
 } from "../outputResolver";
 import { AiError } from "../../ai/types";
 import type { LocalAiServices } from "../../ai/localAiServices";
-import { concatPcmWavsFast } from "../batchRuntime";
+import { concatPcmWavsFast, runBoundedPool } from "../batchRuntime";
 import { getEngineAdvancedSettings } from "../../ai/ttsAdvancedSettings";
 import { edgeTtsProvider } from "../../providers/edgeProvider";
 import { googleTranslateTtsProvider } from "../../providers/googleProvider";
@@ -39,7 +40,7 @@ import {
 import { loadSubtitleSettings } from "../../subtitle/profiles";
 import { getEffectiveRules } from "../../pronunciation";
 import {
-  validateChunkAudioQuality,
+  shapeAndValidateChunkAudioQuality,
   countChunkQualityIssues,
 } from "../../audio/qualityValidator";
 
@@ -159,9 +160,10 @@ export class TtsExecutor {
       audioExt,
     } = resolveBatchVoiceTarget(ttsSnapshot?.voiceId, ttsSnapshot?.model);
     const speed = ttsSnapshot?.speed && ttsSnapshot.speed !== 1 ? ttsSnapshot.speed : undefined;
+    let resolvedEngine: string | null = null;
     if (!isOnlineVoice) {
       try {
-        ai.resolveEngine(model, voiceId, normalizedText, undefined, speed);
+        resolvedEngine = ai.resolveEngine(model, voiceId, normalizedText, undefined, speed).caps.engine;
       } catch (e) {
         return fail(10, AiError.from(e).message);
       }
@@ -173,142 +175,177 @@ export class TtsExecutor {
     const scratchScope = `tts-${job.id}`.replace(/[^\w-]/g, "_");
     const sortedChunks = [...chunks].sort((a, b) => a.index - b.index);
     const totalChunks = sortedChunks.length;
-    for (let i = 0; i < totalChunks; i++) {
-      if (isCancelled?.()) return cancelled(Math.floor(10 + (i / totalChunks) * 60));
-      const chunk = sortedChunks[i];
-      try {
-        const outputPath = await ai.scratchPath(
-          scratchScope,
-          `chunk_${String(i + 1).padStart(4, "0")}.${audioExt}`
-        );
-        let r: {
-          durationSec: number;
-          outputPath: string;
-          leadingSilenceMs?: number;
-          trailingSilenceMs?: number;
-          majorPunctuationSplit?: boolean;
-        };
-        if (isGoogleVoice) {
-          r = await googleTranslateTtsProvider.synthesize({
-            voiceId,
-            text: chunk.text,
-            outputPath,
-            speed,
-            pronunciationRules: effectiveRules,
-          });
-        } else if (isEdgeVoice) {
-          r = await edgeTtsProvider.synthesize({
-            voiceId,
-            text: chunk.text,
-            outputPath,
-            speed,
-            pronunciationRules: effectiveRules,
-          });
-        } else {
-          r = await ai.synthesize({
-            model,
-            voiceId,
-            text: chunk.text,
-            outputPath,
-            speed,
-            advancedSettings: jobAdvancedSettings,
-            pronunciationRules: effectiveRules,
-            punctuationPauses: ttsSnapshot?.pauses,
-          });
+    const synthConcurrency = isOnlineVoice ? 3 : 1;
+    let completedSynth = 0;
+
+    type SynthStepResult = {
+      durationSec: number;
+      outputPath: string;
+      leadingSilenceMs?: number;
+      trailingSilenceMs?: number;
+      majorPunctuationSplit?: boolean;
+    };
+
+    const applySynthResult = (chunk: ChunkItem, r: SynthStepResult) => {
+      chunk.durationSec = r.durationSec; // real audio duration → synthesized_timing subtitles
+      chunk.audioUrl = r.outputPath;
+      chunk.audioFilePath = r.outputPath;
+      if (typeof r.leadingSilenceMs === "number") chunk.leadingSilenceMs = r.leadingSilenceMs;
+      if (typeof r.trailingSilenceMs === "number") chunk.trailingSilenceMs = r.trailingSilenceMs;
+      (chunk as ChunkItem & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit = Boolean(
+        r.majorPunctuationSplit
+      );
+      chunk.status = "ready";
+      completedSynth += 1;
+      const pct = Math.floor(10 + (completedSynth / totalChunks) * 55);
+      onProgress?.(pct, `Đang tạo giọng đọc: đoạn ${completedSynth}/${totalChunks}...`);
+    };
+
+    const canUseGpuMiniBatch =
+      !isOnlineVoice &&
+      totalChunks >= 2 &&
+      typeof ai.synthesizeBatch === "function" &&
+      (resolvedEngine === "omnivoice" || resolvedEngine === "qwen");
+
+    try {
+      if (canUseGpuMiniBatch) {
+        for (let start = 0; start < totalChunks; start += 3) {
+          await waitIfPaused?.();
+          if (isCancelled?.()) {
+            return cancelled(Math.floor(10 + (completedSynth / Math.max(1, totalChunks)) * 55));
+          }
+          const batchChunks = sortedChunks.slice(start, start + 3);
+          const outputPaths = await Promise.all(
+            batchChunks.map((_, k) =>
+              ai.scratchPath(
+                scratchScope,
+                `chunk_${String(start + k + 1).padStart(4, "0")}.${audioExt}`
+              )
+            )
+          );
+          const batchResults = await ai.synthesizeBatch(
+            batchChunks.map((chunk, k) => ({
+              model,
+              voiceId,
+              text: chunk.text,
+              outputPath: outputPaths[k],
+              speed,
+              advancedSettings: jobAdvancedSettings,
+              pronunciationRules: effectiveRules,
+              punctuationPauses: ttsSnapshot?.pauses,
+            }))
+          );
+          for (let k = 0; k < batchChunks.length; k++) {
+            applySynthResult(batchChunks[k], batchResults[k]);
+          }
         }
-        chunk.durationSec = r.durationSec; // real audio duration → synthesized_timing subtitles
-        chunk.audioUrl = r.outputPath;
-        chunk.audioFilePath = r.outputPath;
-        if (typeof r.leadingSilenceMs === "number") chunk.leadingSilenceMs = r.leadingSilenceMs;
-        if (typeof r.trailingSilenceMs === "number") chunk.trailingSilenceMs = r.trailingSilenceMs;
-        (chunk as ChunkItem & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit = Boolean(
-          r.majorPunctuationSplit
+      } else {
+        const synthRun = await runBoundedPool(
+          sortedChunks,
+          synthConcurrency,
+          async (chunk, i) => {
+            const outputPath = await ai.scratchPath(
+              scratchScope,
+              `chunk_${String(i + 1).padStart(4, "0")}.${audioExt}`
+            );
+            let r: SynthStepResult;
+            if (isGoogleVoice) {
+              r = await googleTranslateTtsProvider.synthesize({
+                voiceId,
+                text: chunk.text,
+                outputPath,
+                speed,
+                pronunciationRules: effectiveRules,
+              });
+            } else if (isEdgeVoice) {
+              r = await edgeTtsProvider.synthesize({
+                voiceId,
+                text: chunk.text,
+                outputPath,
+                speed,
+                pronunciationRules: effectiveRules,
+              });
+            } else {
+              r = await ai.synthesize({
+                model,
+                voiceId,
+                text: chunk.text,
+                outputPath,
+                speed,
+                advancedSettings: jobAdvancedSettings,
+                pronunciationRules: effectiveRules,
+                punctuationPauses: ttsSnapshot?.pauses,
+              });
+            }
+            applySynthResult(chunk, r);
+          },
+          { isCancelled, waitIfPaused }
         );
-        chunk.status = "ready";
-      } catch (e) {
-        const err = AiError.from(e);
-        if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(Math.floor(10 + (i / totalChunks) * 55));
-        return fail(Math.floor(10 + (i / totalChunks) * 55), `Lỗi tạo giọng đoạn ${i + 1}/${totalChunks}: ${err.message}`);
+        if (synthRun.cancelled) {
+          return cancelled(Math.floor(10 + (completedSynth / Math.max(1, totalChunks)) * 55));
+        }
       }
-      const pct = Math.floor(10 + ((i + 1) / totalChunks) * 55);
-      onProgress?.(pct, `Đang tạo giọng đọc: đoạn ${i + 1}/${totalChunks}...`);
-      if (i + 1 < totalChunks) {
-        await waitIfPaused?.();
-        if (isCancelled?.()) return cancelled(pct);
-      }
+    } catch (e) {
+      const err = AiError.from(e);
+      const curPct = Math.floor(10 + (completedSynth / Math.max(1, totalChunks)) * 55);
+      if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(curPct);
+      return fail(curPct, `Lỗi tạo giọng đoạn ${Math.min(totalChunks, completedSynth + 1)}/${totalChunks}: ${err.message}`);
     }
 
-    // 4b. Dedicated post-TTS Whisper quality validation pass (avoids TTS <-> ASR GPU model thrashing)
+    // 4b. Dedicated post-TTS Whisper pause-shaping & quality validation pass (avoids TTS <-> ASR GPU model thrashing)
     const transSnapshotForQc =
       job.effectiveConfigSnapshot?.tasks.transcription || job.configOverrides.transcription;
     const effectiveAsrModel = resolveBatchWhisperModelId(
       transSnapshotForQc?.whisperModel || loadSubtitleSettings().whisperModel
     );
     let retriesUsed = 0;
+    const runFusedShapeAndQc = async (chunk: ChunkItem) => {
+      const majorSplit = Boolean(
+        (chunk as ChunkItem & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit
+      );
+      const fused = await shapeAndValidateChunkAudioQuality(chunk, {
+        customAi: ai,
+        speed,
+        asrModelId: effectiveAsrModel,
+        projectId: "current",
+        punctuationPauses: ttsSnapshot?.pauses,
+        majorAlreadySplit: majorSplit,
+      });
+      if (typeof fused.durationSec === "number" && fused.durationSec > 0) {
+        chunk.durationSec = fused.durationSec;
+      }
+      if (typeof fused.leadingSilenceMs === "number") {
+        chunk.leadingSilenceMs = fused.leadingSilenceMs;
+      }
+      if (typeof fused.trailingSilenceMs === "number") {
+        chunk.trailingSilenceMs = fused.trailingSilenceMs;
+      }
+      chunk.qualityReview = fused.review;
+    };
+
     if (typeof ai.validateAudioQuality === "function" && sortedChunks.length > 0) {
       if (sortedChunks.length > 1) {
         await waitIfPaused?.();
         if (isCancelled?.()) return cancelled(65);
       }
       onProgress?.(68, "Đang hậu kiểm chất lượng giọng đọc bằng Whisper...");
-      const maybeShapeChunkPauses = async (chunk: ChunkItem) => {
-        if (
-          !ttsSnapshot?.pauses ||
-          !chunk.audioFilePath ||
-          typeof ai.enforcePunctuationPauses !== "function"
-        ) {
-          return;
-        }
-        const majorSplit = Boolean(
-          (chunk as ChunkItem & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit
-        );
-        const inner = chunk.text.trim().slice(0, -1);
-        const needsShape = majorSplit
-          ? /[,，、:;：；]/.test(inner)
-          : /[,.;:!?…，、。；：！？]/.test(inner);
-        if (!needsShape) return;
-        try {
-          const shaped = await ai.enforcePunctuationPauses({
-            audioPath: chunk.audioFilePath,
-            text: chunk.text,
-            punctuationPauses: ttsSnapshot.pauses,
-            speed,
-            majorAlreadySplit: majorSplit,
-            asrModelId: effectiveAsrModel,
-          });
-          if (shaped && typeof shaped.durationSec === "number" && shaped.durationSec > 0) {
-            chunk.durationSec = shaped.durationSec;
-            if (typeof shaped.leadingSilenceMs === "number") {
-              chunk.leadingSilenceMs = shaped.leadingSilenceMs;
-            }
-            if (typeof shaped.trailingSilenceMs === "number") {
-              chunk.trailingSilenceMs = shaped.trailingSilenceMs;
-            }
-          }
-        } catch {
-          // Non-blocking: pause shaping failure must not abort batch synthesis
-        }
-      };
 
       for (let i = 0; i < sortedChunks.length; i++) {
         if (isCancelled?.()) return cancelled(68);
         const chunk = sortedChunks[i];
-        await maybeShapeChunkPauses(chunk);
         try {
-          chunk.qualityReview = await validateChunkAudioQuality(
-            chunk,
-            undefined,
-            ai,
-            speed,
-            effectiveAsrModel,
-            "current"
-          );
+          await runFusedShapeAndQc(chunk);
         } catch {
           // Non-blocking: quality check failure must not abort batch synthesis
         }
+        const qcPct = Math.floor(68 + ((i + 1) / sortedChunks.length) * 6);
+        onProgress?.(
+          qcPct,
+          `Đang hậu kiểm Whisper: đoạn ${i + 1}/${sortedChunks.length}...`
+        );
         if (i + 1 < sortedChunks.length) {
           await waitIfPaused?.();
-          if (isCancelled?.()) return cancelled(68);
+          if (isCancelled?.()) return cancelled(qcPct);
         }
       }
 
@@ -340,84 +377,100 @@ export class TtsExecutor {
           );
 
           // Sub-pass A: Batch synthesize all flagged chunks in this round
-          for (const chunk of flaggedChunks) {
-            if (isCancelled?.()) return cancelled(70);
-            try {
-              const retryOutputPath = await ai.scratchPath(
-                scratchScope,
-                `chunk_${String(chunk.index).padStart(4, "0")}_retry${attempt}.${audioExt}`
-              );
-              let r: {
-                durationSec: number;
-                outputPath: string;
-                leadingSilenceMs?: number;
-                trailingSilenceMs?: number;
-                majorPunctuationSplit?: boolean;
-              };
-              if (isGoogleVoice) {
-                r = await googleTranslateTtsProvider.synthesize({
-                  voiceId,
-                  text: chunk.text,
-                  outputPath: retryOutputPath,
-                  speed,
-                  pronunciationRules: effectiveRules,
-                });
-              } else if (isEdgeVoice) {
-                r = await edgeTtsProvider.synthesize({
-                  voiceId,
-                  text: chunk.text,
-                  outputPath: retryOutputPath,
-                  speed,
-                  pronunciationRules: effectiveRules,
-                });
-              } else {
-                r = await ai.synthesize({
-                  model,
-                  voiceId,
-                  text: chunk.text,
-                  outputPath: retryOutputPath,
-                  speed,
-                  advancedSettings: jobAdvancedSettings,
-                  pronunciationRules: effectiveRules,
-                  punctuationPauses: ttsSnapshot?.pauses,
-                });
+          let retryDone = 0;
+          await runBoundedPool(
+            flaggedChunks,
+            synthConcurrency,
+            async (chunk) => {
+              if (isCancelled?.()) return;
+              try {
+                const retryOutputPath = await ai.scratchPath(
+                  scratchScope,
+                  `chunk_${String(chunk.index).padStart(4, "0")}_retry${attempt}.${audioExt}`
+                );
+                let r: {
+                  durationSec: number;
+                  outputPath: string;
+                  leadingSilenceMs?: number;
+                  trailingSilenceMs?: number;
+                  majorPunctuationSplit?: boolean;
+                };
+                if (isGoogleVoice) {
+                  r = await googleTranslateTtsProvider.synthesize({
+                    voiceId,
+                    text: chunk.text,
+                    outputPath: retryOutputPath,
+                    speed,
+                    pronunciationRules: effectiveRules,
+                  });
+                } else if (isEdgeVoice) {
+                  r = await edgeTtsProvider.synthesize({
+                    voiceId,
+                    text: chunk.text,
+                    outputPath: retryOutputPath,
+                    speed,
+                    pronunciationRules: effectiveRules,
+                  });
+                } else {
+                  r = await ai.synthesize({
+                    model,
+                    voiceId,
+                    text: chunk.text,
+                    outputPath: retryOutputPath,
+                    speed,
+                    advancedSettings: jobAdvancedSettings,
+                    pronunciationRules: effectiveRules,
+                    punctuationPauses: ttsSnapshot?.pauses,
+                  });
+                }
+                chunk.durationSec = r.durationSec;
+                chunk.audioUrl = r.outputPath;
+                chunk.audioFilePath = r.outputPath;
+                if (typeof r.leadingSilenceMs === "number") chunk.leadingSilenceMs = r.leadingSilenceMs;
+                if (typeof r.trailingSilenceMs === "number") chunk.trailingSilenceMs = r.trailingSilenceMs;
+                (chunk as ChunkItem & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit = Boolean(
+                  r.majorPunctuationSplit
+                );
+                chunk.status = "ready";
+              } catch (e) {
+                const err = AiError.from(e);
+                if (err.code === "CANCELLED" || isCancelled?.()) throw e;
+                // Non-blocking on retry: preserve previous chunk audio if retry synthesis fails
+              } finally {
+                retryDone += 1;
+                onProgress?.(
+                  71,
+                  `Đang tạo lại (Lần ${attempt}/${maxAutoRetries}): ${retryDone}/${flaggedChunks.length}...`
+                );
               }
-              chunk.durationSec = r.durationSec;
-              chunk.audioUrl = r.outputPath;
-              chunk.audioFilePath = r.outputPath;
-              if (typeof r.leadingSilenceMs === "number") chunk.leadingSilenceMs = r.leadingSilenceMs;
-              if (typeof r.trailingSilenceMs === "number") chunk.trailingSilenceMs = r.trailingSilenceMs;
-              (chunk as ChunkItem & { _majorPunctuationSplit?: boolean })._majorPunctuationSplit = Boolean(
-                r.majorPunctuationSplit
-              );
-              chunk.status = "ready";
-            } catch (e) {
-              const err = AiError.from(e);
-              if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(70);
-              // Non-blocking on retry: preserve previous chunk audio if retry synthesis fails
+            },
+            { isCancelled, waitIfPaused }
+          ).catch((e) => {
+            const err = AiError.from(e);
+            if (err.code === "CANCELLED" || isCancelled?.()) {
+              throw e;
             }
-          }
+          });
+          if (isCancelled?.()) return cancelled(71);
 
           // Sub-pass B: Batch validate all flagged chunks in this round via Whisper
           onProgress?.(
             72,
             `Đang hậu kiểm lại ${flaggedChunks.length} đoạn (Lần ${attempt}/${maxAutoRetries})...`
           );
-          for (const chunk of flaggedChunks) {
+          for (let rIdx = 0; rIdx < flaggedChunks.length; rIdx++) {
             if (isCancelled?.()) return cancelled(72);
-            await maybeShapeChunkPauses(chunk);
+            const chunk = flaggedChunks[rIdx];
             try {
-              chunk.qualityReview = await validateChunkAudioQuality(
-                chunk,
-                undefined,
-                ai,
-                speed,
-                effectiveAsrModel,
-                "current"
-              );
+              await runFusedShapeAndQc(chunk);
             } catch {
               // Non-blocking
             }
+            const rPct = Math.floor(72 + ((rIdx + 1) / flaggedChunks.length) * 2);
+            onProgress?.(
+              rPct,
+              `Đang hậu kiểm lại (Lần ${attempt}/${maxAutoRetries}): ${rIdx + 1}/${flaggedChunks.length}...`
+            );
           }
         }
       }
@@ -444,13 +497,28 @@ export class TtsExecutor {
     if (audioResolution.action !== "skip") {
       onProgress?.(75, "Đang ghép nối tệp âm thanh Master...");
       const pauses = computeChunkPausesMs(sortedChunks, ttsSnapshot?.pauses);
-      const concatInputs = sortedChunks.map((c, i) => ({
-        path: c.audioUrl as string,
-        gapAfterMs: pauses[i],
-      }));
+      const concatInputs = sortedChunks.map((c, i) => {
+        const isLast = i === sortedChunks.length - 1;
+        const targetPauseMs =
+          !isLast && ttsSnapshot?.pauses
+            ? getTargetPauseMs(c.text, ttsSnapshot.pauses, c.pauseAfterMs)
+            : undefined;
+        return {
+          path: c.audioUrl as string,
+          gapAfterMs: pauses[i],
+          ...(typeof targetPauseMs === "number" ? { targetPauseMs } : {}),
+        };
+      });
+      const needsPrecisionTrim = sortedChunks.some((c, i) => {
+        if (i >= sortedChunks.length - 1) return false;
+        const targetMs = concatInputs[i].targetPauseMs;
+        if (typeof targetMs !== "number") return false;
+        const edgeMs = (c.trailingSilenceMs ?? 0) + (sortedChunks[i + 1]?.leadingSilenceMs ?? 0);
+        return edgeMs > targetMs + 30;
+      });
       try {
         const fastWav =
-          targetAudioFormat === "wav"
+          targetAudioFormat === "wav" && !needsPrecisionTrim
             ? await concatPcmWavsFast(concatInputs, audioResolution.resolvedPath)
             : null;
         if (fastWav) {

@@ -39,6 +39,7 @@ import {
 } from "../outputResolver";
 import { AiError } from "../../ai/types";
 import type { LocalAiServices } from "../../ai/localAiServices";
+import { runBoundedPool } from "../batchRuntime";
 import { getEngineAdvancedSettings } from "../../ai/ttsAdvancedSettings";
 import { edgeTtsProvider } from "../../providers/edgeProvider";
 import { googleTranslateTtsProvider } from "../../providers/googleProvider";
@@ -255,147 +256,160 @@ export class DubbingExecutor {
       dubbingMode === "source_sync" ||
       dubbingMode === "free_narration" ||
       (dubbingMode as any) === "sentence_group";
+    const dubConcurrency = isOnlineVoice ? 3 : 1;
 
     if (isGroupMode) {
       const groups = planDubbingSpeechGroups(cues);
       const totalGroups = groups.length;
+      const orderedGroupPrimaries: Array<DubAudioSegment | undefined> = new Array(totalGroups);
+      let completedGroups = 0;
       onProgress?.(20, `Đang tạo audio thuyết minh liền mạch cho ${totalGroups} nhóm câu (${cues.length} cue)...`);
 
-      for (let gIdx = 0; gIdx < totalGroups; gIdx++) {
-        if (isCancelled?.()) return cancelled(Math.floor(20 + (gIdx / totalGroups) * 50));
+      try {
+        const grpRun = await runBoundedPool(
+          groups,
+          dubConcurrency,
+          async (group) => {
+            const primaryCueIndex = group.sourceCueIds[0];
+            const cleanText = normalizeDubbingText(group.speechText || group.sourceText);
+            const groupSpanSec = Math.max(0.2, Number((group.endSec - group.startSec).toFixed(3)));
+            const availableSec = Math.max(groupSpanSec, group.availableDurationSec);
 
-        const group = groups[gIdx];
-        const primaryCueIndex = group.sourceCueIds[0];
-        const cleanText = normalizeDubbingText(group.speechText || group.sourceText);
-        const groupSpanSec = Math.max(0.2, Number((group.endSec - group.startSec).toFixed(3)));
-        const availableSec = Math.max(groupSpanSec, group.availableDurationSec);
+            const raw = await synthesizeDubbingUnit(cleanText, group.groupId);
 
-        try {
-          const raw = await synthesizeDubbingUnit(cleanText, group.groupId);
+            let fittedDurationSec = raw.durationSec;
+            let speedFactor = 1.0;
 
-          let fittedDurationSec = raw.durationSec;
-          let speedFactor = 1.0;
+            if (dubbingMode !== "free_narration") {
+              const fit = calculateTimingFit(raw.durationSec, availableSec, speedCeiling);
+              fittedDurationSec = fit.fittedDurationSec;
+              speedFactor = fit.speedFactor;
 
-          if (dubbingMode !== "free_narration") {
-            const fit = calculateTimingFit(raw.durationSec, availableSec, speedCeiling);
-            fittedDurationSec = fit.fittedDurationSec;
-            speedFactor = fit.speedFactor;
-
-            if (fit.isStretched && fit.speedFactor > 1.001) {
-              const stretched = await applyWsolaTimeStretchToWavFile(raw.outputPath, fit.speedFactor);
-              if (stretched && stretched.isStretched) {
-                fittedDurationSec = stretched.fittedDurationSec;
-                speedFactor = stretched.appliedSpeedFactor;
+              if (fit.isStretched && fit.speedFactor > 1.001) {
+                const stretched = await applyWsolaTimeStretchToWavFile(raw.outputPath, fit.speedFactor);
+                if (stretched && stretched.isStretched) {
+                  fittedDurationSec = stretched.fittedDurationSec;
+                  speedFactor = stretched.appliedSpeedFactor;
+                }
               }
             }
-          }
 
-          const primarySegment: DubAudioSegment = {
-            cueIndex: primaryCueIndex,
-            text: cleanText,
-            status: "ready",
-            targetDurationSec: groupSpanSec,
-            rawDurationSec: raw.durationSec,
-            speedFactor,
-            fittedDurationSec,
-            audioStartSec: group.startSec,
-            audioEndSec: Number((group.startSec + fittedDurationSec).toFixed(3)),
-            audioFilePath: raw.outputPath,
-            groupId: group.groupId,
-            groupCueIndices: [...group.sourceCueIds],
-            isGroupPrimary: true,
-            primaryCueIndex,
-          };
+            const primarySegment: DubAudioSegment = {
+              cueIndex: primaryCueIndex,
+              text: cleanText,
+              status: "ready",
+              targetDurationSec: groupSpanSec,
+              rawDurationSec: raw.durationSec,
+              speedFactor,
+              fittedDurationSec,
+              audioStartSec: group.startSec,
+              audioEndSec: Number((group.startSec + fittedDurationSec).toFixed(3)),
+              audioFilePath: raw.outputPath,
+              groupId: group.groupId,
+              groupCueIndices: [...group.sourceCueIds],
+              isGroupPrimary: true,
+              primaryCueIndex,
+            };
 
-          const expanded = expandGroupSegmentToCueSegments(group, primarySegment, cues);
-          Object.assign(audioSegments, expanded);
-          primarySegmentsForQc.push(audioSegments[primaryCueIndex]);
-        } catch (e) {
-          const err = AiError.from(e);
-          if (err.code === "CANCELLED" || isCancelled?.()) {
-            return cancelled(Math.floor(20 + (gIdx / totalGroups) * 50));
-          }
-          return fail(
-            Math.floor(20 + (gIdx / totalGroups) * 50),
-            `Lỗi tạo giọng nhóm câu ${gIdx + 1}/${totalGroups}: ${err.message}`
-          );
+            const expanded = expandGroupSegmentToCueSegments(group, primarySegment, cues);
+            Object.assign(audioSegments, expanded);
+            const gOrder = groups.indexOf(group);
+            if (gOrder >= 0) {
+              orderedGroupPrimaries[gOrder] = audioSegments[primaryCueIndex];
+            }
+            completedGroups += 1;
+            const pct = Math.floor(20 + (completedGroups / totalGroups) * 45);
+            onProgress?.(pct, `Đang tạo giọng nhóm câu ${completedGroups}/${totalGroups}...`);
+          },
+          { isCancelled, waitIfPaused }
+        );
+        for (const pSeg of orderedGroupPrimaries) {
+          if (pSeg) primarySegmentsForQc.push(pSeg);
         }
-
-        const pct = Math.floor(20 + ((gIdx + 1) / totalGroups) * 45);
-        onProgress?.(pct, `Đang tạo giọng nhóm câu ${gIdx + 1}/${totalGroups}...`);
-        if (gIdx + 1 < totalGroups) {
-          await waitIfPaused?.();
-          if (isCancelled?.()) return cancelled(pct);
+        if (grpRun.cancelled) {
+          return cancelled(Math.floor(20 + (completedGroups / Math.max(1, totalGroups)) * 45));
         }
+      } catch (e) {
+        const err = AiError.from(e);
+        const curPct = Math.floor(20 + (completedGroups / Math.max(1, totalGroups)) * 45);
+        if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(curPct);
+        return fail(curPct, `Lỗi tạo giọng nhóm câu ${Math.min(totalGroups, completedGroups + 1)}/${totalGroups}: ${err.message}`);
       }
     } else {
       // Mode 1: cue_strict (1:1 per-cue synthesis)
       const total = cues.length;
+      const orderedCuePrimaries: Array<DubAudioSegment | undefined> = new Array(total);
+      let completedCues = 0;
       onProgress?.(20, `Đang tạo audio lồng tiếng cho ${total} câu...`);
 
-      for (let i = 0; i < total; i++) {
-        if (isCancelled?.()) return cancelled(Math.floor(20 + (i / total) * 50));
+      try {
+        const cueRun = await runBoundedPool(
+          cues,
+          dubConcurrency,
+          async (cue, i) => {
+            const nextCue = cues[i + 1];
+            const cleanText = normalizeDubbingText(cue.text);
+            const cueDuration = Math.max(0.2, Number((cue.endSec - cue.startSec).toFixed(3)));
+            const availableSec = nextCue
+              ? Math.max(cueDuration, Number((nextCue.startSec - cue.startSec - DEFAULT_SAFETY_GAP_SEC).toFixed(3)))
+              : cueDuration;
 
-        const cue = cues[i];
-        const nextCue = cues[i + 1];
-        const cleanText = normalizeDubbingText(cue.text);
-        const cueDuration = Math.max(0.2, Number((cue.endSec - cue.startSec).toFixed(3)));
-        const availableSec = nextCue
-          ? Math.max(cueDuration, Number((nextCue.startSec - cue.startSec - DEFAULT_SAFETY_GAP_SEC).toFixed(3)))
-          : cueDuration;
+            const raw = await synthesizeDubbingUnit(
+              cleanText,
+              `cue_${String(i + 1).padStart(4, "0")}`
+            );
 
-        try {
-          const raw = await synthesizeDubbingUnit(
-            cleanText,
-            `cue_${String(i + 1).padStart(4, "0")}`
-          );
+            let fittedDurationSec = raw.durationSec;
+            let speedFactor = 1.0;
 
-          let fittedDurationSec = raw.durationSec;
-          let speedFactor = 1.0;
+            if (dubbingMode !== "free_narration") {
+              const fit = calculateTimingFit(raw.durationSec, availableSec, speedCeiling);
+              fittedDurationSec = fit.fittedDurationSec;
+              speedFactor = fit.speedFactor;
 
-          if (dubbingMode !== "free_narration") {
-            const fit = calculateTimingFit(raw.durationSec, availableSec, speedCeiling);
-            fittedDurationSec = fit.fittedDurationSec;
-            speedFactor = fit.speedFactor;
-
-            if (fit.isStretched && fit.speedFactor > 1.001) {
-              const stretched = await applyWsolaTimeStretchToWavFile(raw.outputPath, fit.speedFactor);
-              if (stretched && stretched.isStretched) {
-                fittedDurationSec = stretched.fittedDurationSec;
-                speedFactor = stretched.appliedSpeedFactor;
+              if (fit.isStretched && fit.speedFactor > 1.001) {
+                const stretched = await applyWsolaTimeStretchToWavFile(raw.outputPath, fit.speedFactor);
+                if (stretched && stretched.isStretched) {
+                  fittedDurationSec = stretched.fittedDurationSec;
+                  speedFactor = stretched.appliedSpeedFactor;
+                }
               }
             }
-          }
 
-          const segment: DubAudioSegment = {
-            cueIndex: cue.index,
-            text: cleanText,
-            status: "ready",
-            targetDurationSec: cueDuration,
-            rawDurationSec: raw.durationSec,
-            speedFactor,
-            fittedDurationSec,
-            audioStartSec: cue.startSec,
-            audioEndSec: Number((cue.startSec + fittedDurationSec).toFixed(3)),
-            audioFilePath: raw.outputPath,
-            isGroupPrimary: true,
-            primaryCueIndex: cue.index,
-          };
+            const segment: DubAudioSegment = {
+              cueIndex: cue.index,
+              text: cleanText,
+              status: "ready",
+              targetDurationSec: cueDuration,
+              rawDurationSec: raw.durationSec,
+              speedFactor,
+              fittedDurationSec,
+              audioStartSec: cue.startSec,
+              audioEndSec: Number((cue.startSec + fittedDurationSec).toFixed(3)),
+              audioFilePath: raw.outputPath,
+              isGroupPrimary: true,
+              primaryCueIndex: cue.index,
+            };
 
-          audioSegments[cue.index] = segment;
-          primarySegmentsForQc.push(segment);
-        } catch (e) {
-          const err = AiError.from(e);
-          if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(Math.floor(20 + (i / total) * 50));
-          return fail(Math.floor(20 + (i / total) * 50), `Lỗi tạo giọng câu ${i + 1}/${total}: ${err.message}`);
+            audioSegments[cue.index] = segment;
+            orderedCuePrimaries[i] = segment;
+            completedCues += 1;
+            const pct = Math.floor(20 + (completedCues / total) * 45);
+            onProgress?.(pct, `Đang tạo giọng đọc câu ${completedCues}/${total}...`);
+          },
+          { isCancelled, waitIfPaused }
+        );
+        for (const pSeg of orderedCuePrimaries) {
+          if (pSeg) primarySegmentsForQc.push(pSeg);
         }
-
-        const pct = Math.floor(20 + ((i + 1) / total) * 45);
-        onProgress?.(pct, `Đang tạo giọng đọc câu ${i + 1}/${total}...`);
-        if (i + 1 < total) {
-          await waitIfPaused?.();
-          if (isCancelled?.()) return cancelled(pct);
+        if (cueRun.cancelled) {
+          return cancelled(Math.floor(20 + (completedCues / Math.max(1, total)) * 45));
         }
+      } catch (e) {
+        const err = AiError.from(e);
+        const curPct = Math.floor(20 + (completedCues / Math.max(1, total)) * 45);
+        if (err.code === "CANCELLED" || isCancelled?.()) return cancelled(curPct);
+        return fail(curPct, `Lỗi tạo giọng câu ${Math.min(total, completedCues + 1)}/${total}: ${err.message}`);
       }
     }
 
@@ -429,9 +443,14 @@ export class DubbingExecutor {
         } catch {
           // Non-blocking: quality check failure must not abort batch synthesis
         }
+        const qcPct = Math.floor(68 + ((i + 1) / primarySegmentsForQc.length) * 6);
+        onProgress?.(
+          qcPct,
+          `Đang hậu kiểm Whisper: đoạn ${i + 1}/${primarySegmentsForQc.length}...`
+        );
         if (i + 1 < primarySegmentsForQc.length) {
           await waitIfPaused?.();
-          if (isCancelled?.()) return cancelled(68);
+          if (isCancelled?.()) return cancelled(qcPct);
         }
       }
     }

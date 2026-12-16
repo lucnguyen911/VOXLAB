@@ -1,4 +1,4 @@
-import { AudioQualityReview, AudioQualityStatus, ChunkItem } from "../../types/ui";
+import { AudioQualityReview, AudioQualityStatus, ChunkItem, PunctuationPauses } from "../../types/ui";
 import { getSharedAiServices } from "../batch/batchRuntime";
 import { LocalAiServices } from "../ai/localAiServices";
 import { loadSubtitleSettings } from "../subtitle/profiles";
@@ -633,6 +633,199 @@ export async function validateChunkAudioQuality(
     validatorVersion: QUALITY_VALIDATOR_VERSION,
     asrModelId: effectiveAsrModel,
     audioSignature: audioSig,
+  };
+}
+
+export interface ShapeAndValidateChunkResult {
+  review: AudioQualityReview;
+  shaped?: boolean;
+  durationSec?: number;
+  leadingSilenceMs?: number;
+  trailingSilenceMs?: number;
+}
+
+/**
+ * Fused punctuation pause shaping + Post-QC validation helper.
+ * When `ai.shapeAndValidateAudio` is available, runs both in 1 IPC round-trip and 1 WAV read;
+ * otherwise falls back transparently to `enforcePunctuationPauses` + `validateChunkAudioQuality`.
+ */
+export async function shapeAndValidateChunkAudioQuality(
+  chunk: QualityCheckableItem,
+  options: {
+    language?: string;
+    customAi?: LocalAiServices | null;
+    speed?: number;
+    asrModelId?: string;
+    projectId?: string;
+    punctuationPauses?: PunctuationPauses;
+    majorAlreadySplit?: boolean;
+  } = {}
+): Promise<ShapeAndValidateChunkResult> {
+  const {
+    language,
+    customAi,
+    speed,
+    asrModelId,
+    projectId = "current",
+    punctuationPauses,
+    majorAlreadySplit = false,
+  } = options;
+  const now = Date.now();
+  const effectiveAsrModel = asrModelId || loadSubtitleSettings().whisperModel;
+  const audioSig = getChunkAudioSignature(chunk);
+  const itemText = getItemText(chunk);
+  const cleanSpeechText = replacePauseTokensWithBoundary(itemText);
+  const effectiveRules = getEffectiveRules(projectId);
+
+  const ai = customAi !== undefined ? customAi : await getSharedAiServices();
+  const innerText = cleanSpeechText.trim().slice(0, -1);
+  const needsShape = Boolean(
+    punctuationPauses &&
+      (majorAlreadySplit
+        ? /[,，、:;：；]/.test(innerText)
+        : /[,.;:!?…，、。；：！？]/.test(innerText))
+  );
+
+  if (!needsShape) {
+    const review = await validateChunkAudioQuality(
+      chunk,
+      language,
+      ai,
+      speed,
+      effectiveAsrModel,
+      projectId
+    );
+    return { review };
+  }
+
+  if (ai && chunk.audioFilePath && typeof ai.shapeAndValidateAudio === "function") {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        try {
+          void ai.cancelActive?.();
+        } catch {
+          // ignore
+        }
+        reject(new Error("Quá thời gian chờ ASR (25s)"));
+      }, ASR_VALIDATION_TIMEOUT_MS);
+    });
+
+    let shouldFallbackToTwoStep = false;
+    try {
+      const fused = await Promise.race([
+        ai.shapeAndValidateAudio({
+          audioPath: chunk.audioFilePath,
+          text: cleanSpeechText,
+          punctuationPauses,
+          language,
+          speed,
+          majorAlreadySplit,
+          asrModelId: effectiveAsrModel,
+          pronunciationRules: effectiveRules,
+          projectId,
+        }),
+        timeoutPromise,
+      ]);
+      const q = fused?.quality;
+      if (!q || typeof q.status !== "string") {
+        shouldFallbackToTwoStep = true;
+      } else {
+        const review: AudioQualityReview = {
+          status: q.status,
+          issues: q.issues || [],
+          metrics: q.metrics,
+          words: q.words,
+          summary: q.summary || (q.status === "pass" ? "Đạt" : "Đã kiểm tra"),
+          checkedAt: now,
+          audioPath: chunk.audioFilePath,
+          text: itemText,
+          validatorVersion: QUALITY_VALIDATOR_VERSION,
+          asrModelId: q.asrModelId || effectiveAsrModel,
+          audioSignature: audioSig,
+          retryCount: q.status === "unverified" ? 1 : 0,
+        };
+        return {
+          review,
+          shaped: fused.shaped,
+          durationSec: fused.durationSec,
+          leadingSilenceMs: fused.leadingSilenceMs,
+          trailingSilenceMs: fused.trailingSilenceMs,
+        };
+      }
+    } catch (err: any) {
+      if (err?.code === "UNKNOWN_METHOD" || /unknown method/i.test(String(err?.message || ""))) {
+        shouldFallbackToTwoStep = true;
+      } else {
+        console.warn(
+          `[QualityValidator] Fused shapeAndValidateAudio failed on chunk ${chunk.id ?? chunk.cueIndex}:`,
+          err
+        );
+        return {
+          review: {
+            status: "unverified",
+            issues: [],
+            summary: `Chưa kiểm chứng (${err?.message || "Không thể kết nối bộ kiểm tra"})`,
+            checkedAt: now,
+            audioPath: chunk.audioFilePath,
+            text: itemText,
+            validatorVersion: QUALITY_VALIDATOR_VERSION,
+            asrModelId: effectiveAsrModel,
+            audioSignature: audioSig,
+            retryCount: 1,
+          },
+        };
+      }
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+    if (!shouldFallbackToTwoStep) {
+      // unreachable
+    }
+  }
+
+  let updatedDur: number | undefined;
+  let updatedLead: number | undefined;
+  let updatedTrail: number | undefined;
+  let shapedFlag: boolean | undefined;
+  if (ai && chunk.audioFilePath && punctuationPauses && typeof ai.enforcePunctuationPauses === "function") {
+    try {
+      const shaped = await ai.enforcePunctuationPauses({
+        audioPath: chunk.audioFilePath,
+        text: cleanSpeechText,
+        punctuationPauses,
+        language,
+        speed,
+        majorAlreadySplit,
+        asrModelId: effectiveAsrModel,
+      });
+      shapedFlag = shaped.shaped;
+      if (typeof shaped.durationSec === "number" && shaped.durationSec > 0) {
+        updatedDur = shaped.durationSec;
+      }
+      if (typeof shaped.leadingSilenceMs === "number") updatedLead = shaped.leadingSilenceMs;
+      if (typeof shaped.trailingSilenceMs === "number") updatedTrail = shaped.trailingSilenceMs;
+    } catch {
+      // non-blocking
+    }
+  }
+
+  const chunkForQc =
+    updatedDur !== undefined ? { ...chunk, durationSec: updatedDur } : chunk;
+  const review = await validateChunkAudioQuality(
+    chunkForQc,
+    language,
+    ai,
+    speed,
+    effectiveAsrModel,
+    projectId
+  );
+  return {
+    review,
+    shaped: shapedFlag,
+    durationSec: updatedDur,
+    leadingSilenceMs: updatedLead,
+    trailingSilenceMs: updatedTrail,
   };
 }
 

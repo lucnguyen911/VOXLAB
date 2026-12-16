@@ -216,6 +216,7 @@ class AsrLifecycleManager:
 
     def __init__(self) -> None:
         self._model: Any = None
+        self._batched_pipeline: Any = None
         self._model_dir: str | None = None
         self._model_id: str | None = None
         self._device: str | None = None
@@ -335,6 +336,7 @@ class AsrLifecycleManager:
             self._model_id = target_id
             self._device = resolved_device
             self._compute_type = resolved_compute
+            self._batched_pipeline = None
 
             load_sec = round(time.perf_counter() - started, 3)
             log(f"[asr] Loaded unified ASR model='{target_id}' dir='{target_dir}' device={resolved_device} compute={resolved_compute} in {load_sec}s")
@@ -343,6 +345,8 @@ class AsrLifecycleManager:
             return self._model
 
     def _unload_locked(self) -> None:
+        if self._batched_pipeline is not None:
+            self._batched_pipeline = None
         if self._model is not None:
             del self._model
             self._model = None
@@ -375,6 +379,91 @@ class AsrLifecycleManager:
                 "device": self._device,
                 "computeType": self._compute_type,
             }
+
+
+def _estimate_audio_duration_for_batching(audio_path: str) -> float:
+    """Fast non-blocking duration check so only long audio uses BatchedInferencePipeline."""
+    try:
+        import soundfile as sf
+
+        info = sf.info(audio_path)
+        return float(info.duration or 0.0)
+    except Exception:
+        try:
+            # Conservative fallback for compressed video/mp3 headers (~1.5 MB threshold)
+            size_mb = os.path.getsize(audio_path) / (1024.0 * 1024.0)
+            return 60.0 if size_mb >= 1.5 else 0.0
+        except OSError:
+            return 0.0
+
+
+def transcribe_with_optional_batching(
+    model: Any,
+    audio_path: str,
+    *,
+    device: str | None = None,
+    language: str | None = None,
+    word_timestamps: bool = True,
+    beam_size: int = 5,
+    vad_filter: bool = True,
+    vad_parameters: dict[str, Any] | None = None,
+    condition_on_previous_text: bool = False,
+    batch_size: int = 8,
+) -> tuple[Any, Any]:
+    """Runs faster-whisper `BatchedInferencePipeline` on CUDA for long subtitle/transcription audio (>= 45s)
+    when `vad_filter=True` and `model` is a real `WhisperModel`. Always passes `without_timestamps=False`
+    so segment/word timing is preserved, and falls back transparently to `model.transcribe(...)` on CPU,
+    short clips, mock models, or pipeline errors.
+    """
+    use_batched = False
+    BatchedPipelineCls: Any = None
+    if device == "cuda" and vad_filter and os.path.isfile(audio_path):
+        try:
+            from faster_whisper import BatchedInferencePipeline, WhisperModel
+
+            if isinstance(model, WhisperModel) and _estimate_audio_duration_for_batching(audio_path) >= 45.0:
+                use_batched = True
+                BatchedPipelineCls = BatchedInferencePipeline
+        except Exception:
+            use_batched = False
+
+    if use_batched and BatchedPipelineCls is not None:
+        try:
+            mgr = AsrLifecycleManager.get_instance()
+            pipeline = mgr._batched_pipeline if mgr.current_model is model else None
+            if pipeline is None:
+                pipeline = BatchedPipelineCls(model=model)
+                if mgr.current_model is model:
+                    mgr._batched_pipeline = pipeline
+            kw_batch: dict[str, Any] = {
+                "language": language,
+                "beam_size": beam_size,
+                "word_timestamps": word_timestamps,
+                "without_timestamps": False,
+                "vad_filter": True,
+                "batch_size": batch_size,
+            }
+            if vad_parameters is not None:
+                kw_batch["vad_parameters"] = vad_parameters
+            return pipeline.transcribe(audio_path, **kw_batch)
+        except Exception as e:
+            log(f"[asr_engine] BatchedInferencePipeline fallback to standard transcribe: {e}")
+
+    kw_std: dict[str, Any] = {
+        "language": language,
+        "word_timestamps": word_timestamps,
+        "beam_size": beam_size,
+        "vad_filter": vad_filter,
+        "condition_on_previous_text": condition_on_previous_text,
+    }
+    if vad_filter and vad_parameters is not None:
+        kw_std["vad_parameters"] = vad_parameters
+    try:
+        return model.transcribe(audio_path, **kw_std)
+    except TypeError:
+        kw_std.pop("condition_on_previous_text", None)
+        kw_std.pop("vad_parameters", None)
+        return model.transcribe(audio_path, **kw_std)
 
 
 def get_shared_whisper_model(models_dir: str | None = None, model_id: str | None = None):
@@ -511,12 +600,15 @@ class AsrEngine:
 
         ctx.progress(1, "decoding_audio")
         started = time.perf_counter()
-        segments_iter, info = model.transcribe(
+        vad_flag = bool(params.get("vad", False))
+        segments_iter, info = transcribe_with_optional_batching(
+            model,
             audio_path,
+            device=self.mgr.current_device,
             language=None if language == "auto" else language,
             word_timestamps=word_ts,
             beam_size=int(params.get("beamSize", 5)),
-            vad_filter=bool(params.get("vad", False)),
+            vad_filter=vad_flag,
         )
         duration = float(info.duration or 0.0)
         segments: list[dict[str, Any]] = []

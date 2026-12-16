@@ -163,7 +163,7 @@ export const BottomAudioPlayer: React.FC<BottomAudioPlayerProps> = ({
   const { t } = useI18n();
   const [currentTime, setCurrentTime] = useState(0);
   const [decodedDuration, setDecodedDuration] = useState<number | null>(null);
-  const [volume, setVolume] = useState(0.85);
+  const [volume, setVolume] = useState(1.0);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
   const [isDownloading, setIsDownloading] = useState(false);
@@ -327,7 +327,7 @@ export const BottomAudioPlayer: React.FC<BottomAudioPlayerProps> = ({
           setDecodedDuration(realDuration);
         }
 
-        const effectiveVol = isMutedRef.current ? 0 : volumeRef.current * 0.45;
+        const effectiveVol = isMutedRef.current ? 0 : volumeRef.current;
         gainNodeRef.current.gain.setValueAtTime(effectiveVol, ctx.currentTime);
 
         const source = ctx.createBufferSource();
@@ -361,7 +361,7 @@ export const BottomAudioPlayer: React.FC<BottomAudioPlayerProps> = ({
   // Sync volume / mute changes into GainNode
   useEffect(() => {
     if (gainNodeRef.current && audioContextRef.current) {
-      const effectiveVol = isMuted ? 0 : volume * 0.45;
+      const effectiveVol = isMuted ? 0 : volume;
       gainNodeRef.current.gain.setValueAtTime(effectiveVol, audioContextRef.current.currentTime);
     }
   }, [volume, isMuted]);

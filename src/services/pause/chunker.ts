@@ -18,8 +18,8 @@ export interface SmartChunkOptions {
  * - Preserves single sentences up to 600 chars intact unless an emergency clause split is required.
  */
 export const TTS_SMART_CHUNK_OPTIONS: Readonly<SmartChunkOptions> = {
-  targetSentences: 4,
-  softMaxChars: 340,
+  targetSentences: 3,
+  softMaxChars: 300,
   hardMaxChars: 600,
 };
 

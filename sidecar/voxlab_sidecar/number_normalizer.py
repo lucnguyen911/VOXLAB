@@ -1530,11 +1530,49 @@ def collapse_number_tokens(
             idx += 1
             continue
 
-        # Single-token hyphenated number + word/unit compound (e.g. "15-liter" -> ["15", "liter"], "75-kilowatt-hour" -> ["75", "kwh"], "18-wheelers" -> ["18", "wheelers"])
+        # Single-token hyphenated number + word/unit compound (e.g. "15-liter" -> ["15", "liter"], "75-kilowatt-hour" -> ["75", "kwh"], "18-wheelers" -> ["18", "wheelers"], "1.7-million-square-foot" -> ["1700000", "square", "foot"])
         m_num_hyphen_word = re.fullmatch(r"(\d+(?:,\d{3})*(?:\.\d+)?)-([a-z]+(?:-[a-z]+)*)", cleaned)
         if m_num_hyphen_word:
             num_part = normalize_digit_string(m_num_hyphen_word.group(1))
             word_part = m_num_hyphen_word.group(2)
+            sub_words = [w for w in word_part.split("-") if w]
+            if (
+                len(sub_words) > 1
+                and sub_words[0] in ALL_SCALES
+                and re.fullmatch(r"-?\d+(?:\.\d+)?", num_part)
+            ):
+                scale_val = ALL_SCALES[sub_words[0]]
+                scaled_canon = (
+                    _scale_decimal_string(num_part, scale_val)
+                    if "." in num_part
+                    else str(int(num_part) * scale_val)
+                )
+                spans.append(NormalizedSpan(
+                    canonical=scaled_canon,
+                    orig_start=idx,
+                    orig_end=idx + 1,
+                    is_number=True,
+                ))
+                rem_parts = sub_words[1:]
+                rem_hyphen = "-".join(rem_parts)
+                if rem_hyphen in HYPHENATED_UNIT_MAP:
+                    spans.append(NormalizedSpan(
+                        canonical=HYPHENATED_UNIT_MAP[rem_hyphen],
+                        orig_start=idx,
+                        orig_end=idx + 1,
+                        is_number=False,
+                    ))
+                else:
+                    for rem_i, rem_w in enumerate(rem_parts):
+                        spans.append(NormalizedSpan(
+                            canonical=SINGLE_WORD_UNIT_MAP.get(rem_w, rem_w) if rem_i == 0 else rem_w,
+                            orig_start=idx,
+                            orig_end=idx + 1,
+                            is_number=False,
+                        ))
+                idx += 1
+                continue
+
             spans.append(NormalizedSpan(
                 canonical=num_part,
                 orig_start=idx,
@@ -1556,14 +1594,13 @@ def collapse_number_tokens(
                     is_number=False,
                 ))
             else:
-                for sub_w in word_part.split("-"):
-                    if sub_w:
-                        spans.append(NormalizedSpan(
-                            canonical=SINGLE_WORD_UNIT_MAP.get(sub_w, sub_w),
-                            orig_start=idx,
-                            orig_end=idx + 1,
-                            is_number=False,
-                        ))
+                for sub_i, sub_w in enumerate(sub_words):
+                    spans.append(NormalizedSpan(
+                        canonical=SINGLE_WORD_UNIT_MAP.get(sub_w, sub_w) if sub_i == 0 else sub_w,
+                        orig_start=idx,
+                        orig_end=idx + 1,
+                        is_number=False,
+                    ))
             idx += 1
             continue
 
@@ -1681,6 +1718,44 @@ def collapse_number_tokens(
         # Check hyphenated compound numbers (e.g. 'twenty-third', 'sixty-nine', 'thirty-five-year', 'eighteen-wheelers')
         if "-" in cleaned and not is_ip_address(cleaned):
             sub_parts = [p for p in cleaned.split("-") if p]
+            if (
+                len(sub_parts) > 1
+                and spans
+                and spans[-1].is_number
+                and not has_boundary_before(idx)
+                and sub_parts[0] in ALL_SCALES
+                and re.fullmatch(r"-?\d+(?:\.\d+)?", spans[-1].canonical)
+            ):
+                scale_val = ALL_SCALES[sub_parts[0]]
+                if "." in spans[-1].canonical:
+                    new_canon = _scale_decimal_string(spans[-1].canonical, scale_val)
+                else:
+                    new_canon = str(int(spans[-1].canonical) * scale_val)
+                spans[-1] = NormalizedSpan(
+                    canonical=new_canon,
+                    orig_start=spans[-1].orig_start,
+                    orig_end=idx + 1,
+                    is_number=True,
+                )
+                rem_parts = sub_parts[1:]
+                rem_hyphen = "-".join(rem_parts)
+                if rem_hyphen in HYPHENATED_UNIT_MAP:
+                    spans.append(NormalizedSpan(
+                        canonical=HYPHENATED_UNIT_MAP[rem_hyphen],
+                        orig_start=idx,
+                        orig_end=idx + 1,
+                        is_number=False,
+                    ))
+                else:
+                    for rem_i, rem_w in enumerate(rem_parts):
+                        spans.append(NormalizedSpan(
+                            canonical=SINGLE_WORD_UNIT_MAP.get(rem_w, rem_w) if rem_i == 0 else rem_w,
+                            orig_start=idx,
+                            orig_end=idx + 1,
+                            is_number=False,
+                        ))
+                idx += 1
+                continue
             if len(sub_parts) > 1:
                 if is_vi:
                     val_hyphen, consumed_hyphen = parse_vietnamese_number_phrase(sub_parts, 0)
@@ -1716,9 +1791,9 @@ def collapse_number_tokens(
                             is_number=False,
                         ))
                     else:
-                        for rem_w in sub_parts[consumed_hyphen:]:
+                        for rem_i, rem_w in enumerate(sub_parts[consumed_hyphen:]):
                             spans.append(NormalizedSpan(
-                                canonical=SINGLE_WORD_UNIT_MAP.get(rem_w, rem_w),
+                                canonical=SINGLE_WORD_UNIT_MAP.get(rem_w, rem_w) if rem_i == 0 else rem_w,
                                 orig_start=idx,
                                 orig_end=idx + 1,
                                 is_number=False,

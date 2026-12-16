@@ -1,9 +1,11 @@
 """OmniVoice adapter (k2-fsa/OmniVoice). Runtime: `core`."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 import re
 import sys
+import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -150,42 +152,70 @@ def _estimate_punctuation_pause_sec(text: str) -> float:
     return total
 
 
+_REF_DUR_CACHE_MAX = 32
+_REF_DUR_CACHE: OrderedDict[tuple[str, int, int], tuple[float, float] | None] = OrderedDict()
+_REF_DUR_CACHE_LOCK = threading.Lock()
+
+
 def _measure_ref_durations_sec(ref_audio_path: str) -> tuple[float, float] | None:
-    """Returns `(outer_active_span_sec, speech_only_sec)` for a reference audio file."""
+    """Returns `(outer_active_span_sec, speech_only_sec)` for a reference audio file (cached by file stat)."""
+    try:
+        abs_path = os.path.abspath(ref_audio_path)
+        st = os.stat(abs_path)
+        cache_key = (abs_path, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        with _REF_DUR_CACHE_LOCK:
+            if cache_key in _REF_DUR_CACHE:
+                _REF_DUR_CACHE.move_to_end(cache_key)
+                return _REF_DUR_CACHE[cache_key]
+
+    result: tuple[float, float] | None = None
     try:
         import numpy as np
         import soundfile as sf
 
         info = sf.info(ref_audio_path)
         raw_dur = float(info.duration)
-        if raw_dur < 1.0:
-            return None
-        data, sr = sf.read(ref_audio_path, dtype="float32", always_2d=True)
-        if data.size == 0 or sr <= 0:
-            return None
-        mono = data.mean(axis=1)
-        frame = max(1, int(round(0.020 * sr)))
-        if mono.size < frame:
-            return (0.95 * raw_dur, 0.90 * raw_dur)
-        n_frames = mono.size // frame
-        rms = np.sqrt(np.mean(mono[: n_frames * frame].reshape(n_frames, frame) ** 2, axis=1))
-        active_mask = rms >= 0.008
-        active_idx = np.where(active_mask)[0]
-        if active_idx.size == 0:
-            return (0.95 * raw_dur, 0.90 * raw_dur)
-        outer_dur = ((int(active_idx[-1]) - int(active_idx[0]) + 1) * frame) / float(sr)
-        # Bridge 1-frame (20ms) stop closures inside active speech
-        bridged = active_mask.copy()
-        for k in range(1, bridged.size - 1):
-            if not bridged[k] and bridged[k - 1] and bridged[k + 1]:
-                bridged[k] = True
-        speech_only_dur = (int(np.sum(bridged)) * frame) / float(sr)
-        return (
-            max(1.0, outer_dur) if outer_dur >= 1.0 else (0.95 * raw_dur),
-            max(0.8, speech_only_dur),
-        )
+        if raw_dur >= 1.0:
+            data, sr = sf.read(ref_audio_path, dtype="float32", always_2d=True)
+            if data.size > 0 and sr > 0:
+                mono = data.mean(axis=1)
+                frame = max(1, int(round(0.020 * sr)))
+                if mono.size < frame:
+                    result = (0.95 * raw_dur, 0.90 * raw_dur)
+                else:
+                    n_frames = mono.size // frame
+                    rms = np.sqrt(np.mean(mono[: n_frames * frame].reshape(n_frames, frame) ** 2, axis=1))
+                    active_mask = rms >= 0.008
+                    active_idx = np.where(active_mask)[0]
+                    if active_idx.size == 0:
+                        result = (0.95 * raw_dur, 0.90 * raw_dur)
+                    else:
+                        outer_dur = ((int(active_idx[-1]) - int(active_idx[0]) + 1) * frame) / float(sr)
+                        # Bridge 1-frame (20ms) stop closures inside active speech
+                        bridged = active_mask.copy()
+                        for k in range(1, bridged.size - 1):
+                            if not bridged[k] and bridged[k - 1] and bridged[k + 1]:
+                                bridged[k] = True
+                        speech_only_dur = (int(np.sum(bridged)) * frame) / float(sr)
+                        result = (
+                            max(1.0, outer_dur) if outer_dur >= 1.0 else (0.95 * raw_dur),
+                            max(0.8, speech_only_dur),
+                        )
     except Exception:
-        return None
+        result = None
+
+    if cache_key is not None:
+        with _REF_DUR_CACHE_LOCK:
+            _REF_DUR_CACHE[cache_key] = result
+            _REF_DUR_CACHE.move_to_end(cache_key)
+            while len(_REF_DUR_CACHE) > _REF_DUR_CACHE_MAX:
+                _REF_DUR_CACHE.popitem(last=False)
+
+    return result
 
 
 def _estimate_calibrated_duration_sec(
@@ -201,7 +231,7 @@ def _estimate_calibrated_duration_sec(
     if not text or not ref_text or not ref_audio_path or not os.path.isfile(ref_audio_path):
         return None
     words = text.strip().split()
-    if len(words) < 8:
+    if len(words) < 4:
         return None
     alpha_chars = [c for c in text if c.isalpha()]
     if not alpha_chars:
@@ -237,7 +267,8 @@ def _estimate_calibrated_duration_sec(
         return None
 
     if raw_dur > cal_dur * 1.06:
-        calibrated = max(cal_dur, 0.85 * raw_dur)
+        min_ratio = 0.78 if len(words) <= 7 else 0.85
+        calibrated = max(cal_dur, min_ratio * raw_dur)
         return round(max(0.5, min(300.0, calibrated)), 3)
     return None
 
@@ -263,13 +294,64 @@ class OmniVoiceAdapter(TtsEngineAdapter):
     python_package = "omnivoice"
     required_files = ("config.json", "model.safetensors", "audio_tokenizer/model.safetensors")
 
+    _VOICE_PROMPT_CACHE_MAX = 16
+
     def __init__(self) -> None:
         self._model = None
         self.device: str | None = None
+        self._voice_prompt_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._prompt_cache_lock = threading.Lock()
 
     @property
     def loaded(self) -> bool:
         return self._model is not None
+
+    def _resolve_ref_audio_and_text(self, req: SynthesisRequest) -> tuple[str | None, str | None]:
+        if req.ref_audio_path and os.path.isfile(req.ref_audio_path):
+            ref_audio = req.ref_audio_path
+            ref_txt = (req.ref_text or "").strip()
+            if not ref_txt:
+                from ..audio_ops import prepare_clone_reference
+
+                ref_audio, ref_txt = prepare_clone_reference(req.ref_audio_path, req.ref_text, language=req.language)
+            return ref_audio, ref_txt
+        # Fallback to local default sample to guarantee speaker consistency across document chunks
+        default_sample = _find_default_sample()
+        if default_sample and os.path.isfile(default_sample):
+            return default_sample, "Xin chào, đây là bản nghe thử giọng đọc mẫu trên VoxLab."
+        return None, None
+
+    def _get_or_create_voice_prompt(
+        self,
+        ref_audio: str,
+        ref_text: str,
+        preprocess_prompt: bool,
+    ) -> Any | None:
+        if self._model is None or not hasattr(self._model, "create_voice_clone_prompt"):
+            return None
+        try:
+            abs_path = os.path.abspath(ref_audio)
+            st = os.stat(abs_path)
+            cache_key = (abs_path, int(st.st_mtime_ns), int(st.st_size), ref_text, bool(preprocess_prompt))
+        except OSError:
+            return None
+
+        with self._prompt_cache_lock:
+            if cache_key in self._voice_prompt_cache:
+                self._voice_prompt_cache.move_to_end(cache_key)
+                return self._voice_prompt_cache[cache_key]
+
+        prompt = self._model.create_voice_clone_prompt(
+            ref_audio=ref_audio,
+            ref_text=ref_text,
+            preprocess_prompt=preprocess_prompt,
+        )
+        with self._prompt_cache_lock:
+            self._voice_prompt_cache[cache_key] = prompt
+            self._voice_prompt_cache.move_to_end(cache_key)
+            while len(self._voice_prompt_cache) > self._VOICE_PROMPT_CACHE_MAX:
+                self._voice_prompt_cache.popitem(last=False)
+        return prompt
 
     def load(self, model_dir: str, device: str) -> dict[str, Any]:
         import torch
@@ -299,31 +381,26 @@ class OmniVoiceAdapter(TtsEngineAdapter):
         kwargs: dict[str, Any] = {"text": req.text}
         if req.language:
             kwargs["language"] = req.language
-        if req.ref_audio_path and os.path.isfile(req.ref_audio_path):
-            ref_audio = req.ref_audio_path
-            ref_txt = (req.ref_text or "").strip()
-            if not ref_txt:
-                from ..audio_ops import prepare_clone_reference
-                ref_audio, ref_txt = prepare_clone_reference(req.ref_audio_path, req.ref_text, language=req.language)
-            kwargs["ref_audio"] = ref_audio
-            kwargs["ref_text"] = ref_txt
-        else:
-            # Fallback to local default sample to guarantee speaker consistency across document chunks
-            default_sample = _find_default_sample()
-            if default_sample and os.path.isfile(default_sample):
-                kwargs["ref_audio"] = default_sample
-                kwargs["ref_text"] = "Xin chào, đây là bản nghe thử giọng đọc mẫu trên VoxLab."
-            else:
-                # Deterministic seed fallback if no reference audio exists at all
-                torch.manual_seed(42)
-                if torch.cuda.is_available():
-                    torch.cuda.manual_seed_all(42)
-
         if req.speed is not None:
             kwargs["speed"] = float(req.speed)
 
         extra = req.extra or {}
         apply_clamped_extra(kwargs, extra, _OMNIVOICE_EXTRA_SPECS)
+
+        ref_audio, ref_txt = self._resolve_ref_audio_and_text(req)
+        if ref_audio and ref_txt is not None:
+            preprocess_prompt = bool(kwargs.get("preprocess_prompt", True))
+            prompt = self._get_or_create_voice_prompt(ref_audio, str(ref_txt), preprocess_prompt)
+            if prompt is not None:
+                kwargs["voice_clone_prompt"] = prompt
+            else:
+                kwargs["ref_audio"] = ref_audio
+                kwargs["ref_text"] = ref_txt
+        else:
+            # Deterministic seed fallback if no reference audio exists at all
+            torch.manual_seed(42)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(42)
 
         dur = extra.get("duration")
         if dur is not None and str(dur).strip() != "" and str(dur).lower() != "auto":
@@ -333,11 +410,11 @@ class OmniVoiceAdapter(TtsEngineAdapter):
                     kwargs["duration"] = max(0.1, min(300.0, dur_val))
             except (ValueError, TypeError):
                 pass
-        elif kwargs.get("ref_audio") and kwargs.get("ref_text"):
+        elif ref_audio and ref_txt:
             cal_dur = _estimate_calibrated_duration_sec(
                 req.text,
-                str(kwargs["ref_text"]),
-                str(kwargs["ref_audio"]),
+                str(ref_txt),
+                str(ref_audio),
                 speed=req.speed,
             )
             if cal_dur is not None and cal_dur > 0:
@@ -346,7 +423,78 @@ class OmniVoiceAdapter(TtsEngineAdapter):
         audios = self._model.generate(**kwargs)
         return np.asarray(audios[0], dtype=np.float32), int(self._model.sampling_rate)
 
+    def synthesize_batch(self, reqs: list[SynthesisRequest]) -> list[tuple[np.ndarray, int]]:
+        import numpy as np
+        import torch
+
+        if not reqs:
+            return []
+        if len(reqs) == 1:
+            return [self.synthesize(reqs[0])]
+
+        # Only batch homogeneous requests sharing reference audio and inference extra config
+        first = reqs[0]
+        first_extra = first.extra or {}
+        if not all(
+            (r.ref_audio_path == first.ref_audio_path and (r.ref_text or "") == (first.ref_text or "") and (r.extra or {}) == first_extra)
+            for r in reqs[1:]
+        ):
+            return [self.synthesize(r) for r in reqs]
+
+        ref_audio, ref_txt = self._resolve_ref_audio_and_text(first)
+        if self._model is None or not hasattr(self._model, "create_voice_clone_prompt"):
+            return [self.synthesize(r) for r in reqs]
+
+        batch_kwargs: dict[str, Any] = {"text": [r.text for r in reqs]}
+        if any(r.language for r in reqs):
+            batch_kwargs["language"] = [r.language for r in reqs]
+        if any(r.speed is not None for r in reqs):
+            batch_kwargs["speed"] = [float(r.speed) if r.speed is not None else None for r in reqs]
+
+        apply_clamped_extra(batch_kwargs, first_extra, _OMNIVOICE_EXTRA_SPECS)
+
+        if ref_audio and ref_txt is not None:
+            preprocess_prompt = bool(batch_kwargs.get("preprocess_prompt", True))
+            prompt = self._get_or_create_voice_prompt(ref_audio, str(ref_txt), preprocess_prompt)
+            if prompt is not None:
+                batch_kwargs["voice_clone_prompt"] = prompt
+            else:
+                batch_kwargs["ref_audio"] = ref_audio
+                batch_kwargs["ref_text"] = ref_txt
+        else:
+            torch.manual_seed(42)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(42)
+
+        dur = first_extra.get("duration")
+        if dur is not None and str(dur).strip() != "" and str(dur).lower() != "auto":
+            try:
+                dur_val = float(dur)
+                if dur_val > 0:
+                    batch_kwargs["duration"] = max(0.1, min(300.0, dur_val))
+            except (ValueError, TypeError):
+                pass
+        elif ref_audio and ref_txt:
+            cal_durs = [
+                _estimate_calibrated_duration_sec(r.text, str(ref_txt), str(ref_audio), speed=r.speed)
+                for r in reqs
+            ]
+            if any(d is not None and d > 0 for d in cal_durs):
+                batch_kwargs["duration"] = [d if (d is not None and d > 0) else None for d in cal_durs]
+
+        try:
+            audios = self._model.generate(**batch_kwargs)
+            sr = int(self._model.sampling_rate)
+            return [(np.asarray(a, dtype=np.float32), sr) for a in audios]
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                release_torch_memory()
+                return [self.synthesize(r) for r in reqs]
+            raise
+
     def unload(self) -> None:
         self._model = None
         self.device = None
+        with self._prompt_cache_lock:
+            self._voice_prompt_cache.clear()
         release_torch_memory()

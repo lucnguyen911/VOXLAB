@@ -5,8 +5,10 @@ OmniVoice and qwen-tts. Output always carries Resemble's Perth implicit watermar
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 import re
+import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -133,13 +135,56 @@ class ChatterboxAdapter(TtsEngineAdapter):
         "added_tokens.json", "conds.pt",
     )
 
+    _CONDS_CACHE_MAX = 16
+
     def __init__(self) -> None:
         self._model = None
         self.device: str | None = None
+        self._default_conds: Any = None
+        self._conds_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._conds_cache_lock = threading.Lock()
 
     @property
     def loaded(self) -> bool:
         return self._model is not None
+
+    def _prepare_cached_conditionals(self, ref_audio_path: str | None, norm_loudness: bool) -> bool:
+        """Prepares or reuses cached Chatterbox Conditionals so `generate()` skips re-extracting
+        reference embeddings across chunks and sub-380-char splits. Returns True if conditionals
+        were applied in-place (caller must omit `audio_prompt_path`), False otherwise.
+        """
+        if self._model is None:
+            return False
+        if not ref_audio_path:
+            if self._default_conds is not None:
+                self._model.conds = self._default_conds
+                return True
+            return False
+        if not hasattr(self._model, "prepare_conditionals"):
+            return False
+        try:
+            abs_path = os.path.abspath(ref_audio_path)
+            st = os.stat(abs_path)
+            cache_key = (abs_path, int(st.st_mtime_ns), int(st.st_size), bool(norm_loudness))
+        except OSError:
+            return False
+
+        with self._conds_cache_lock:
+            if cache_key in self._conds_cache:
+                self._conds_cache.move_to_end(cache_key)
+                self._model.conds = self._conds_cache[cache_key]
+                return True
+
+        self._model.prepare_conditionals(ref_audio_path, exaggeration=0.0, norm_loudness=norm_loudness)
+        conds = getattr(self._model, "conds", None)
+        if conds is not None:
+            with self._conds_cache_lock:
+                self._conds_cache[cache_key] = conds
+                self._conds_cache.move_to_end(cache_key)
+                while len(self._conds_cache) > self._CONDS_CACHE_MAX:
+                    self._conds_cache.popitem(last=False)
+            return True
+        return False
 
     def load(self, model_dir: str, device: str) -> dict[str, Any]:
         if device != "cuda" or not cuda_available():
@@ -155,6 +200,7 @@ class ChatterboxAdapter(TtsEngineAdapter):
         from chatterbox.tts_turbo import ChatterboxTurboTTS
 
         self._model = ChatterboxTurboTTS.from_local(model_dir, "cuda")
+        self._default_conds = getattr(self._model, "conds", None)
         self.device = device
         trim_process_working_set()
         return cuda_load_summary("float32", int(self._model.sr))
@@ -163,10 +209,15 @@ class ChatterboxAdapter(TtsEngineAdapter):
         import numpy as np
 
         kwargs: dict[str, Any] = {"text": req.text}
+        apply_clamped_extra(kwargs, req.extra or {}, _CHATTERBOX_EXTRA_SPECS)
+        norm_loudness = bool(kwargs.get("norm_loudness", True))
+
         if req.ref_audio_path:
             _check_ref_duration(req.ref_audio_path)
-            kwargs["audio_prompt_path"] = req.ref_audio_path
-        apply_clamped_extra(kwargs, req.extra or {}, _CHATTERBOX_EXTRA_SPECS)
+            if not self._prepare_cached_conditionals(req.ref_audio_path, norm_loudness):
+                kwargs["audio_prompt_path"] = req.ref_audio_path
+        else:
+            self._prepare_cached_conditionals(None, norm_loudness)
 
         sr = int(self._model.sr)
         parts = _split_chatterbox_text(req.text, CHATTERBOX_MAX_CHARS_PER_CALL)
@@ -192,7 +243,15 @@ class ChatterboxAdapter(TtsEngineAdapter):
     def unload(self) -> None:
         self._model = None
         self.device = None
+        self._default_conds = None
+        with self._conds_cache_lock:
+            self._conds_cache.clear()
         release_torch_memory()
+
+
+_REF_DURATION_CACHE_MAX = 32
+_REF_DURATION_CACHE: OrderedDict[tuple[str, int, int], float] = OrderedDict()
+_REF_DURATION_CACHE_LOCK = threading.Lock()
 
 
 def _check_ref_duration(path: str) -> None:
@@ -200,6 +259,28 @@ def _check_ref_duration(path: str) -> None:
 
     if not os.path.isfile(path):
         raise SidecarError("INPUT_NOT_FOUND", "refAudioPath does not exist")
+    try:
+        abs_path = os.path.abspath(path)
+        st = os.stat(abs_path)
+        cache_key = (abs_path, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        with _REF_DURATION_CACHE_LOCK:
+            if cache_key in _REF_DURATION_CACHE:
+                _REF_DURATION_CACHE.move_to_end(cache_key)
+                if _REF_DURATION_CACHE[cache_key] <= MIN_REF_SECONDS:
+                    raise SidecarError("INVALID_REQUEST", f"Chatterbox reference audio must be longer than {MIN_REF_SECONDS:.0f} s")
+                return
+
     info = sf.info(path)
-    if info.duration <= MIN_REF_SECONDS:
+    dur = float(info.duration)
+    if cache_key is not None:
+        with _REF_DURATION_CACHE_LOCK:
+            _REF_DURATION_CACHE[cache_key] = dur
+            _REF_DURATION_CACHE.move_to_end(cache_key)
+            while len(_REF_DURATION_CACHE) > _REF_DURATION_CACHE_MAX:
+                _REF_DURATION_CACHE.popitem(last=False)
+    if dur <= MIN_REF_SECONDS:
         raise SidecarError("INVALID_REQUEST", f"Chatterbox reference audio must be longer than {MIN_REF_SECONDS:.0f} s")

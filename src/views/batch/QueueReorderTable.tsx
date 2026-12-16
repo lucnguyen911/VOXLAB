@@ -93,6 +93,9 @@ export const QueueReorderTable: React.FC<QueueReorderTableProps> = ({
               const isProcessing = job.status === "processing";
               const isWaiting = job.status === "waiting";
               const isPaused = job.status === "paused";
+              const activeStep = job.executionSequence
+                .map((t) => job.stepResults[t])
+                .find((s) => s?.status === "processing");
 
               return (
                 <tr
@@ -243,6 +246,14 @@ export const QueueReorderTable: React.FC<QueueReorderTableProps> = ({
                           style={{ width: `${Math.max(2, job.progressPct)}%` }}
                         />
                       </div>
+                      {isProcessing && activeStep?.stageMessage && (
+                        <div
+                          className="text-[10px] text-textMuted truncate"
+                          title={activeStep.stageMessage}
+                        >
+                          {activeStep.stageMessage}
+                        </div>
+                      )}
                     </div>
                   </td>
 

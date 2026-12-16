@@ -790,15 +790,21 @@ describe("Queue Race Condition & Hardening Tests (QR1 - QR10)", () => {
 });
 
 describe("Adaptive TTS Smart Chunking Preset (<30s Audio Safety)", () => {
-  it("AD1: groups 4 short sentences into 1 chunk to preserve emotional & narrative context", () => {
+  it("AD1: groups up to 3 short sentences into 1 chunk to preserve emotional & narrative context", () => {
     const script =
       "It happened overnight. Nobody saw the warning signs. By morning, the entire market had shifted. Legacy automakers were left scrambling for answers.";
     const chunks = splitScriptWithPauses(script, TTS_SMART_CHUNK_OPTIONS);
-    assert.equal(chunks.length, 1);
-    assert.equal(chunks[0].text, script);
+    assert.equal(chunks.length, 2);
+    assert.equal(
+      chunks.map((c) => c.text).join(" "),
+      script
+    );
+    assert.ok(
+      chunks.every((c) => estimateSpokenCharLength(c.text) <= (TTS_SMART_CHUNK_OPTIONS.softMaxChars ?? 300))
+    );
   });
 
-  it("AD2: splits long multi-clause sentences (e.g. 38s Battery Day script) into <30s 1-2 sentence chunks", () => {
+  it("AD2: splits long multi-clause sentences (e.g. 38s Battery Day script) into sweet-spot chunks under softMaxChars", () => {
     const s1 =
       "With Tesla's secret $58 per kilowatt-hour dry battery machine now roaring at industrial scale, the era of predatory dealership battery bills is officially dead.";
     const s2 =
@@ -808,13 +814,14 @@ describe("Adaptive TTS Smart Chunking Preset (<30s Audio Safety)", () => {
     const script = `${s1} ${s2} ${s3}`;
 
     const chunks = splitScriptWithPauses(script, TTS_SMART_CHUNK_OPTIONS);
-    assert.equal(chunks.length, 2);
-    assert.equal(chunks[0].text, `${s1} ${s2}`);
-    assert.equal(chunks[1].text, s3);
+    assert.equal(chunks.length, 3);
+    assert.equal(chunks[0].text, s1);
+    assert.equal(chunks[1].text, s2);
+    assert.equal(chunks[2].text, s3);
     for (const chunk of chunks) {
       assert.ok(
-        estimateSpokenCharLength(chunk.text) <= (TTS_SMART_CHUNK_OPTIONS.softMaxChars ?? 340),
-        `Expected spoken length <= 340, got ${estimateSpokenCharLength(chunk.text)}`
+        estimateSpokenCharLength(chunk.text) <= (TTS_SMART_CHUNK_OPTIONS.softMaxChars ?? 300),
+        `Expected spoken length <= 300, got ${estimateSpokenCharLength(chunk.text)}`
       );
     }
   });

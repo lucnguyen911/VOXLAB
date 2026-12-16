@@ -48,6 +48,7 @@ import { stripPauseTokens } from "../services/pause";
 import { sanitizePunctuationPauses } from "../services/pause/punctuationPause";
 import { createEffectiveVoiceSnapshot, resolveEffectiveActiveModel } from "../services/providers";
 import { synthesizeSpeechCore } from "../services/providers/unifiedSynthesis";
+import { groupIndicesByKey } from "../services/dialogue/engineGrouping";
 import { getEffectiveRules, prepareSpokenText } from "../services/pronunciation";
 import {
   checkLocalFileExists,
@@ -66,6 +67,7 @@ import {
 import { MOCK_VOICES } from "../mock/data";
 import {
   QUALITY_VALIDATOR_VERSION,
+  shapeAndValidateChunkAudioQuality,
   validateChunkAudioQuality,
   getChunkAudioSignature,
   pickNextOutdatedChunk,
@@ -192,6 +194,31 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
 
   // Cancel controller ref
   const cancelRequestedRef = useRef(false);
+  const lazyBlobUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const pendingPauseShapeRef = useRef<Map<string, boolean>>(new Map());
+
+  const resolveLazyBlobUrl = useCallback(async (filePath: string): Promise<string> => {
+    const cached = lazyBlobUrlCacheRef.current.get(filePath);
+    if (cached) return cached;
+    const url = await readAudioFileBlobUrl(filePath);
+    if (url) {
+      lazyBlobUrlCacheRef.current.set(filePath, url);
+    }
+    return url;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const u of lazyBlobUrlCacheRef.current.values()) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      }
+      lazyBlobUrlCacheRef.current.clear();
+    };
+  }, []);
 
   // Voice Selection Modal state
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
@@ -494,7 +521,8 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
   const synthesizeSegmentAudio = async (
     seg: DialogueSegment,
     chars: DialogueCharacter[],
-    onProgress?: (pct: number, stage: string) => void
+    onProgress?: (pct: number, stage: string) => void,
+    deferQc = false
   ): Promise<DialogueSegment> => {
     const char = chars.find((c) => c.id === seg.characterId);
     const speed = char?.speed ?? 1.0;
@@ -518,9 +546,34 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
       id: `seg_${seg.id}`,
       punctuationPauses: settings.pauses,
       asrModelId: currentAsrModel,
+      deferPauseShaping: true,
+      skipBlobRead: true,
       onProgress,
     });
 
+    if (deferQc) {
+      pendingPauseShapeRef.current.set(seg.id, Boolean(res.majorPunctuationSplit));
+      return {
+        ...seg,
+        status: "ready",
+        durationSec: res.durationSec,
+        audioBlobUrl: res.blobUrl || undefined,
+        audioFilePath: res.outputPath,
+        ...(typeof res.leadingSilenceMs === "number"
+          ? { leadingSilenceSec: res.leadingSilenceMs / 1000 }
+          : {}),
+        ...(typeof res.trailingSilenceMs === "number"
+          ? { trailingSilenceSec: res.trailingSilenceMs / 1000 }
+          : {}),
+        errorMessage: undefined,
+        effectiveVoiceSnapshot: snapshot,
+        acknowledgedAt: undefined,
+        acknowledgedAudioSignature: undefined,
+        qualityReview: undefined,
+      };
+    }
+
+    pendingPauseShapeRef.current.delete(seg.id);
     const audioSig = `${res.blobUrl || res.outputPath}::${res.durationSec}`;
     const checkingSeg: DialogueSegment = {
       ...seg,
@@ -557,22 +610,64 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
     );
 
     try {
-      const review = await validateChunkAudioQuality(
-        checkingSeg,
-        snapshot.language,
-        undefined,
-        snapshot.speed,
-        currentAsrModel,
-        "dialogue"
-      );
-      const readySeg: DialogueSegment = { ...checkingSeg, qualityReview: review };
+      const fused = await shapeAndValidateChunkAudioQuality(checkingSeg, {
+        language: snapshot.language,
+        speed: snapshot.speed,
+        asrModelId: currentAsrModel,
+        projectId: "dialogue",
+        punctuationPauses: settings.pauses,
+        majorAlreadySplit: Boolean(res.majorPunctuationSplit),
+      });
+      if (fused.shaped && res.outputPath) {
+        const oldUrl = lazyBlobUrlCacheRef.current.get(res.outputPath);
+        if (oldUrl) {
+          try {
+            URL.revokeObjectURL(oldUrl);
+          } catch {
+            // ignore
+          }
+          lazyBlobUrlCacheRef.current.delete(res.outputPath);
+        }
+      }
+      const nextDuration =
+        typeof fused.durationSec === "number" && fused.durationSec > 0
+          ? fused.durationSec
+          : checkingSeg.durationSec;
+      const nextLeadSec =
+        typeof fused.leadingSilenceMs === "number"
+          ? fused.leadingSilenceMs / 1000
+          : checkingSeg.leadingSilenceSec;
+      const nextTrailSec =
+        typeof fused.trailingSilenceMs === "number"
+          ? fused.trailingSilenceMs / 1000
+          : checkingSeg.trailingSilenceSec;
+      const resolvedUrl =
+        res.blobUrl ||
+        (res.outputPath ? await resolveLazyBlobUrl(res.outputPath).catch(() => "") : "");
+      const postShapeSeg: DialogueSegment = {
+        ...checkingSeg,
+        durationSec: nextDuration,
+        audioBlobUrl: resolvedUrl,
+        ...(typeof nextLeadSec === "number" ? { leadingSilenceSec: nextLeadSec } : {}),
+        ...(typeof nextTrailSec === "number" ? { trailingSilenceSec: nextTrailSec } : {}),
+      };
+      const finalSig = getChunkAudioSignature(postShapeSeg);
+      const finalReview = { ...fused.review, audioSignature: finalSig };
+      const readySeg: DialogueSegment = { ...postShapeSeg, qualityReview: finalReview };
       setSegments((prev) =>
         prev.map((s) =>
           s.id === seg.id &&
           s.status === "ready" &&
           (s.cleanText || s.rawText) === (checkingSeg.cleanText || checkingSeg.rawText) &&
           getChunkAudioSignature(s) === audioSig
-            ? { ...s, qualityReview: review }
+            ? {
+                ...s,
+                durationSec: nextDuration,
+                audioBlobUrl: resolvedUrl || s.audioBlobUrl,
+                ...(typeof nextLeadSec === "number" ? { leadingSilenceSec: nextLeadSec } : {}),
+                ...(typeof nextTrailSec === "number" ? { trailingSilenceSec: nextTrailSec } : {}),
+                qualityReview: finalReview,
+              }
             : s
         )
       );
@@ -659,19 +754,62 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
       try {
         const lang = outdatedSeg.effectiveVoiceSnapshot?.language;
         const speed = outdatedSeg.effectiveVoiceSnapshot?.speed;
-        const rawReview = await validateChunkAudioQuality(
-          outdatedSeg,
-          lang,
-          undefined,
-          speed,
-          currentAsrModel,
-          "dialogue"
-        );
+        const needsDeferredShape = pendingPauseShapeRef.current.has(outdatedSeg.id);
+        const majorAlreadySplit = pendingPauseShapeRef.current.get(outdatedSeg.id) ?? false;
+        pendingPauseShapeRef.current.delete(outdatedSeg.id);
+
+        let rawReview: Awaited<ReturnType<typeof validateChunkAudioQuality>>;
+        let nextDuration = outdatedSeg.durationSec;
+        let nextLeadSec = outdatedSeg.leadingSilenceSec;
+        let nextTrailSec = outdatedSeg.trailingSilenceSec;
+
+        if (needsDeferredShape && outdatedSeg.audioFilePath) {
+          const fused = await shapeAndValidateChunkAudioQuality(outdatedSeg, {
+            language: lang,
+            speed,
+            asrModelId: currentAsrModel,
+            projectId: "dialogue",
+            punctuationPauses: settings.pauses,
+            majorAlreadySplit,
+          });
+          if (fused.shaped && outdatedSeg.audioFilePath) {
+            const oldUrl = lazyBlobUrlCacheRef.current.get(outdatedSeg.audioFilePath);
+            if (oldUrl) {
+              try {
+                URL.revokeObjectURL(oldUrl);
+              } catch {
+                // ignore
+              }
+              lazyBlobUrlCacheRef.current.delete(outdatedSeg.audioFilePath);
+            }
+          }
+          if (typeof fused.durationSec === "number" && fused.durationSec > 0) {
+            nextDuration = fused.durationSec;
+          }
+          if (typeof fused.leadingSilenceMs === "number") {
+            nextLeadSec = fused.leadingSilenceMs / 1000;
+          }
+          if (typeof fused.trailingSilenceMs === "number") {
+            nextTrailSec = fused.trailingSilenceMs / 1000;
+          }
+          rawReview = fused.review;
+        } else {
+          rawReview = await validateChunkAudioQuality(
+            outdatedSeg,
+            lang,
+            undefined,
+            speed,
+            currentAsrModel,
+            "dialogue"
+          );
+        }
+
+        const updatedSig = getChunkAudioSignature({ ...outdatedSeg, durationSec: nextDuration });
         const review = resolveAutoRevalidatedReview(
           outdatedSeg.qualityReview,
-          rawReview,
+          { ...rawReview, audioSignature: updatedSig },
           currentAsrModel,
-          audioSig
+          updatedSig
         );
 
         inFlightValidationsRef.current.delete(inFlightKey);
@@ -684,7 +822,13 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
               (s.cleanText || s.rawText) === (outdatedSeg.cleanText || outdatedSeg.rawText) &&
               getChunkAudioSignature(s) === audioSig
             ) {
-              return { ...s, qualityReview: review };
+              return {
+                ...s,
+                durationSec: nextDuration,
+                ...(typeof nextLeadSec === "number" ? { leadingSilenceSec: nextLeadSec } : {}),
+                ...(typeof nextTrailSec === "number" ? { trailingSilenceSec: nextTrailSec } : {}),
+                qualityReview: review,
+              };
             }
             return s;
           })
@@ -828,6 +972,14 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
 
     let targetBlobUrl = seg.audioBlobUrl;
     let currentSeg = seg;
+
+    if (!targetBlobUrl && seg.audioFilePath && seg.status === "ready") {
+      try {
+        targetBlobUrl = await resolveLazyBlobUrl(seg.audioFilePath);
+      } catch {
+        // fallback below if read failed
+      }
+    }
 
     // Synthesize on the fly if not ready yet
     if (!targetBlobUrl || !seg.audioFilePath || seg.status !== "ready") {
@@ -1000,27 +1152,135 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
 
     try {
       let updatedSegments = [...currentSegments];
+      const deferQc = toProcess.length > 1;
+      const synthesizedIds: string[] = [];
 
-      for (let i = 0; i < toProcess.length; i++) {
+      const orderedIndices = groupIndicesByKey(toProcess, (seg) => {
+        const char = characters.find((c) => c.id === seg.characterId);
+        const availableVoices = voices && voices.length > 0 ? voices : MOCK_VOICES;
+        const voiceId = char?.voiceId || availableVoices[0]?.id || "vi-VN-HoaiMyNeural";
+        const matchedVoice = availableVoices.find((v) => v.id === voiceId);
+        if (matchedVoice?.provider === "edge" || matchedVoice?.provider === "google_translate") {
+          return `online:${matchedVoice.provider}`;
+        }
+        return `local:${resolveEffectiveActiveModel(matchedVoice, settings.model || "Omni Voice")}`;
+      });
+
+      for (let step = 0; step < orderedIndices.length; step++) {
         while (isPausedRef.current && !cancelRequestedRef.current) {
           await new Promise((resolve) => setTimeout(resolve, 200));
         }
         if (cancelRequestedRef.current) break;
 
-        const seg = toProcess[i];
-        setConversionProgress({ current: i + 1, total: toProcess.length });
+        const seg = toProcess[orderedIndices[step]];
+        setConversionProgress({ current: step + 1, total: orderedIndices.length });
 
         // Mark segment as generating
         setSegments((prev) =>
           prev.map((s) => (s.id === seg.id ? { ...s, status: "generating" } : s))
         );
 
-        const synthesized = await synthesizeSegmentAudio(seg, characters);
+        const synthesized = await synthesizeSegmentAudio(seg, characters, undefined, deferQc);
+        synthesizedIds.push(seg.id);
 
         updatedSegments = updatedSegments.map((s) =>
           s.id === seg.id ? synthesized : s
         );
         setSegments(updatedSegments);
+      }
+
+      if (!cancelRequestedRef.current && deferQc && synthesizedIds.length > 0) {
+        const synthIdSet = new Set(synthesizedIds);
+        for (let i = 0; i < updatedSegments.length; i++) {
+          while (isPausedRef.current && !cancelRequestedRef.current) {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          if (cancelRequestedRef.current) break;
+
+          const seg = updatedSegments[i];
+          if (!synthIdSet.has(seg.id) || seg.status !== "ready" || !seg.audioFilePath) continue;
+
+          const majorAlreadySplit = pendingPauseShapeRef.current.get(seg.id) ?? false;
+          pendingPauseShapeRef.current.delete(seg.id);
+          const checkingSeg: DialogueSegment = {
+            ...seg,
+            qualityReview: {
+              status: "checking",
+              summary: "Đang hậu kiểm Whisper...",
+              issues: [],
+              checkedAt: Date.now(),
+              audioPath: seg.audioFilePath,
+              text: seg.cleanText || seg.rawText,
+              validatorVersion: QUALITY_VALIDATOR_VERSION,
+              asrModelId: currentAsrModel,
+              audioSignature: getChunkAudioSignature(seg),
+            },
+          };
+          updatedSegments[i] = checkingSeg;
+          setSegments([...updatedSegments]);
+
+          try {
+            const fused = await shapeAndValidateChunkAudioQuality(checkingSeg, {
+              language: seg.effectiveVoiceSnapshot?.language,
+              speed: seg.effectiveVoiceSnapshot?.speed,
+              asrModelId: currentAsrModel,
+              projectId: "dialogue",
+              punctuationPauses: settings.pauses,
+              majorAlreadySplit,
+            });
+            if (fused.shaped && seg.audioFilePath) {
+              const oldUrl = lazyBlobUrlCacheRef.current.get(seg.audioFilePath);
+              if (oldUrl) {
+                try {
+                  URL.revokeObjectURL(oldUrl);
+                } catch {
+                  // ignore
+                }
+                lazyBlobUrlCacheRef.current.delete(seg.audioFilePath);
+              }
+            }
+            const nextDuration =
+              typeof fused.durationSec === "number" && fused.durationSec > 0
+                ? fused.durationSec
+                : seg.durationSec;
+            const nextLeadSec =
+              typeof fused.leadingSilenceMs === "number"
+                ? fused.leadingSilenceMs / 1000
+                : seg.leadingSilenceSec;
+            const nextTrailSec =
+              typeof fused.trailingSilenceMs === "number"
+                ? fused.trailingSilenceMs / 1000
+                : seg.trailingSilenceSec;
+            const nextSegBase: DialogueSegment = {
+              ...seg,
+              durationSec: nextDuration,
+              ...(typeof nextLeadSec === "number" ? { leadingSilenceSec: nextLeadSec } : {}),
+              ...(typeof nextTrailSec === "number" ? { trailingSilenceSec: nextTrailSec } : {}),
+            };
+            const finalSig = getChunkAudioSignature(nextSegBase);
+            updatedSegments[i] = {
+              ...nextSegBase,
+              qualityReview: { ...fused.review, audioSignature: finalSig },
+            };
+            setSegments([...updatedSegments]);
+          } catch (qErr: any) {
+            updatedSegments[i] = {
+              ...seg,
+              qualityReview: {
+                status: "unverified",
+                summary: `Chưa kiểm chứng (${qErr?.message || "lỗi hậu kiểm"})`,
+                issues: [],
+                checkedAt: Date.now(),
+                audioPath: seg.audioFilePath,
+                text: seg.cleanText || seg.rawText,
+                validatorVersion: QUALITY_VALIDATOR_VERSION,
+                asrModelId: currentAsrModel,
+                audioSignature: getChunkAudioSignature(seg),
+              },
+            };
+            setSegments([...updatedSegments]);
+          }
+        }
       }
 
       if (!cancelRequestedRef.current) {

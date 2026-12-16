@@ -667,6 +667,10 @@ def main(argv: list[str] | None = None) -> int:
             _ensure_fresh_qc_modules()
             return audio_ops.enforce_punctuation_pauses(_m, params, ctx)
 
+        def shape_and_validate_handler(_m: str, params: dict, ctx: RequestContext) -> dict:
+            _ensure_fresh_qc_modules()
+            return audio_ops.shape_and_validate_audio(_m, params, ctx)
+
         def assemble_handler(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
             _ensure_fresh_qc_modules()
             return audio_ops.assemble(_m, params, ctx)
@@ -674,6 +678,7 @@ def main(argv: list[str] | None = None) -> int:
         server.register_heavy("audio.assemble", assemble_handler)
         server.register_light("audio.probe", probe_handler)
         server.register_heavy("audio.enforce_punctuation_pauses", enforce_pauses_handler)
+        server.register_heavy("audio.shape_and_validate", shape_and_validate_handler)
         server.register_heavy("audio.validate_quality", validate_quality_handler)
 
         def generate_srt_handler(_m: str, params: dict, ctx: RequestContext) -> dict:
@@ -779,7 +784,12 @@ def main(argv: list[str] | None = None) -> int:
         _refresh_tts_modules()
         return tts.synthesize(_m, params, ctx)
 
+    def synthesize_batch_handler(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+        _refresh_tts_modules()
+        return tts.synthesize_batch(_m, params, ctx)
+
     server.register_heavy("tts.synthesize", synthesize_handler)
+    server.register_heavy("tts.synthesize_batch", synthesize_batch_handler)
     server.register_heavy("tts.unload", tts.unload)
 
     def edge_preview_handler(_m: str, params: dict, ctx: RequestContext) -> dict:

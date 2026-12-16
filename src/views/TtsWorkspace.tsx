@@ -66,11 +66,18 @@ import {
   loadTtsWorkingText,
   saveTtsWorkingText,
 } from "../services/tts/workspaceSessionStorage";
-import { synthesizeSpeechCore } from "../services/providers/unifiedSynthesis";
+import {
+  synthesizeSpeechCore,
+  synthesizeSpeechBatchCore,
+  type SynthesisCoreResult,
+} from "../services/providers/unifiedSynthesis";
+import { resolveLocalEngine } from "../services/ai/ttsEngines";
+import { getTargetPauseMs } from "../services/pause/punctuationPause";
 import { getEngineAdvancedSettings } from "../services/ai/ttsAdvancedSettings";
 import {
   countChunkQualityIssues,
   getChunkAudioSignature,
+  shapeAndValidateChunkAudioQuality,
   validateChunkAudioQuality,
   pickNextOutdatedChunk,
   resolveAutoRevalidatedReview,
@@ -183,9 +190,44 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
     }
   }, [incomingScript, onConsumeIncomingScript]);
 
+  const latestSessionRef = useRef({ stage, workingText, chunks });
+  latestSessionRef.current = { stage, workingText, chunks };
+  const sessionSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lazyBlobUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const pendingPauseShapeRef = useRef<Map<string, boolean>>(new Map());
+
   useEffect(() => {
-    saveTtsSessionBackup({ stage, workingText, chunks });
+    if (sessionSaveTimerRef.current) {
+      clearTimeout(sessionSaveTimerRef.current);
+    }
+    sessionSaveTimerRef.current = setTimeout(() => {
+      sessionSaveTimerRef.current = null;
+      saveTtsSessionBackup(latestSessionRef.current);
+    }, 600);
   }, [stage, workingText, chunks]);
+
+  useEffect(() => {
+    const flushBackup = () => {
+      if (sessionSaveTimerRef.current) {
+        clearTimeout(sessionSaveTimerRef.current);
+        sessionSaveTimerRef.current = null;
+      }
+      saveTtsSessionBackup(latestSessionRef.current);
+    };
+    window.addEventListener("beforeunload", flushBackup);
+    return () => {
+      window.removeEventListener("beforeunload", flushBackup);
+      flushBackup();
+      for (const u of lazyBlobUrlCacheRef.current.values()) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      }
+      lazyBlobUrlCacheRef.current.clear();
+    };
+  }, []);
 
   const reconcileTtsScratchAudio = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -437,12 +479,23 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
     setPlayingChunkId(playingChunkId === id ? null : id);
   };
 
+  const resolveLazyBlobUrl = useCallback(async (filePath: string): Promise<string> => {
+    const cached = lazyBlobUrlCacheRef.current.get(filePath);
+    if (cached) return cached;
+    const url = await readAudioFileBlobUrl(filePath);
+    if (url) {
+      lazyBlobUrlCacheRef.current.set(filePath, url);
+    }
+    return url;
+  }, []);
+
   // Core real synthesis via provider routing & immutable voice snapshot
   const synthesizeChunkCore = async (
     targetChunk: ChunkItem,
     snapshot: EffectiveVoiceSnapshot,
     onStage?: (stage: string) => void,
-    advancedSettings?: Record<string, unknown>
+    advancedSettings?: Record<string, unknown>,
+    synthOptions?: { deferPauseShaping?: boolean; skipBlobRead?: boolean }
   ) => {
     // 1. TRACE VOICE SOURCE (Requirement 1: development-only trace log per chunk)
     if (import.meta.env.DEV) {
@@ -464,6 +517,8 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       punctuationPauses: loadStoredTtsSettings().pauses,
       asrModelId: currentAsrModel,
       advancedSettings,
+      deferPauseShaping: synthOptions?.deferPauseShaping,
+      skipBlobRead: synthOptions?.skipBlobRead,
       onProgress: (pct, stage) => {
         onStage?.(`${stage} (${pct}%)`);
         setProgressStage(`${stage} (${pct}%)`);
@@ -481,6 +536,7 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       outputPath: string;
       leadingSilenceMs?: number;
       trailingSilenceMs?: number;
+      majorPunctuationSplit?: boolean;
     },
     voiceSnapshot: EffectiveVoiceSnapshot,
     firstFinishedCallback?: (readyChunk: ChunkItem) => void,
@@ -503,6 +559,7 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
     };
 
     if (deferQc) {
+      pendingPauseShapeRef.current.set(target.id, Boolean(res.majorPunctuationSplit));
       setChunks((prev) =>
         prev.map((c) =>
           c.id === target.id && c.text === target.text ? baseChunk : c
@@ -512,6 +569,7 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       return baseChunk;
     }
 
+    pendingPauseShapeRef.current.delete(target.id);
     const audioSig = getChunkAudioSignature(baseChunk);
     const checkingChunk: ChunkItem = {
       ...baseChunk,
@@ -537,22 +595,65 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
     );
 
     try {
-      const review = await validateChunkAudioQuality(
-        checkingChunk,
-        voiceSnapshot.language,
-        undefined,
-        voiceSnapshot.speed,
-        currentAsrModel
-      );
-      const readyChunk: ChunkItem = { ...checkingChunk, qualityReview: review };
-      // Only attach QC result if the chunk's text, status, and audio signature have not changed during async validation
+      const fused = await shapeAndValidateChunkAudioQuality(checkingChunk, {
+        language: voiceSnapshot.language,
+        speed: voiceSnapshot.speed,
+        asrModelId: currentAsrModel,
+        projectId: "current",
+        punctuationPauses: loadStoredTtsSettings().pauses,
+        majorAlreadySplit: Boolean(res.majorPunctuationSplit),
+      });
+      if (fused.shaped && res.outputPath) {
+        const oldUrl = lazyBlobUrlCacheRef.current.get(res.outputPath);
+        if (oldUrl) {
+          try {
+            URL.revokeObjectURL(oldUrl);
+          } catch {
+            // ignore
+          }
+          lazyBlobUrlCacheRef.current.delete(res.outputPath);
+        }
+      }
+      const nextDuration =
+        typeof fused.durationSec === "number" && fused.durationSec > 0
+          ? fused.durationSec
+          : checkingChunk.durationSec;
+      const nextLead =
+        typeof fused.leadingSilenceMs === "number"
+          ? fused.leadingSilenceMs
+          : checkingChunk.leadingSilenceMs;
+      const nextTrail =
+        typeof fused.trailingSilenceMs === "number"
+          ? fused.trailingSilenceMs
+          : checkingChunk.trailingSilenceMs;
+      const resolvedUrl =
+        res.blobUrl ||
+        (res.outputPath ? await resolveLazyBlobUrl(res.outputPath).catch(() => "") : "");
+      const postShapeChunk: ChunkItem = {
+        ...checkingChunk,
+        durationSec: nextDuration,
+        audioUrl: resolvedUrl,
+        ...(typeof nextLead === "number" ? { leadingSilenceMs: nextLead } : {}),
+        ...(typeof nextTrail === "number" ? { trailingSilenceMs: nextTrail } : {}),
+      };
+      const postSig = getChunkAudioSignature(postShapeChunk);
+      const finalReview = { ...fused.review, audioSignature: postSig };
+      const readyChunk: ChunkItem = { ...postShapeChunk, qualityReview: finalReview };
+      // Only attach QC result if the chunk's text, status, and initial audio signature have not changed during async validation
       setChunks((prev) =>
         prev.map((c) =>
           c.id === target.id &&
           c.status === "ready" &&
           c.text === checkingChunk.text &&
           getChunkAudioSignature(c) === audioSig
-            ? { ...c, qualityReview: review }
+            ? {
+                ...c,
+                durationSec: nextDuration,
+                audioUrl: resolvedUrl || c.audioUrl,
+                ...(typeof nextLead === "number" ? { leadingSilenceMs: nextLead } : {}),
+                ...(typeof nextTrail === "number" ? { trailingSilenceMs: nextTrail } : {}),
+                qualityReview: finalReview,
+              }
             : c
         )
       );
@@ -635,7 +736,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
     );
     onTriggerJob();
     try {
-      const res = await synthesizeChunkCore(target, snapshotToUse, (s) => setProgressStage(s), singleAdvancedSettings);
+      const res = await synthesizeChunkCore(
+        target,
+        snapshotToUse,
+        (s) => setProgressStage(s),
+        singleAdvancedSettings,
+        { deferPauseShaping: true, skipBlobRead: true }
+      );
       const readyChunk = await processSynthesizedChunkWithQc(target, res, snapshotToUse);
       onPlayChunk?.(readyChunk);
     } catch (err: any) {
@@ -668,13 +775,27 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
   };
   const stableSelectChunk = useCallback((chunk: ChunkItem) => chunkHandlersRef.current.onSelectChunk(chunk), []);
   const stablePlayChunk = useCallback((chunk: ChunkItem) => {
-    const h = chunkHandlersRef.current;
-    if (h.onPlayChunk) {
-      h.onPlayChunk(chunk);
-    } else {
-      h.handlePlayToggle(chunk.id);
-    }
-  }, []);
+    const playNow = async () => {
+      const h = chunkHandlersRef.current;
+      let playable = chunk;
+      if (!playable.audioUrl && playable.audioFilePath) {
+        try {
+          const url = await resolveLazyBlobUrl(playable.audioFilePath);
+          if (url) {
+            playable = { ...playable, audioUrl: url };
+          }
+        } catch {
+          // ignore read error; fallback to chunk
+        }
+      }
+      if (h.onPlayChunk) {
+        h.onPlayChunk(playable);
+      } else {
+        h.handlePlayToggle(playable.id);
+      }
+    };
+    void playNow();
+  }, [resolveLazyBlobUrl]);
   const stableRegenerateChunk = useCallback((id: string) => {
     void chunkHandlersRef.current.handleRegenerateChunk(id);
   }, []);
@@ -745,12 +866,55 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       try {
         const lang = outdatedChunk.effectiveVoiceSnapshot?.language;
         const speed = outdatedChunk.effectiveVoiceSnapshot?.speed;
-        const rawReview = await validateChunkAudioQuality(outdatedChunk, lang, undefined, speed, currentAsrModel);
+        const needsDeferredShape = pendingPauseShapeRef.current.has(outdatedChunk.id);
+        const majorAlreadySplit = pendingPauseShapeRef.current.get(outdatedChunk.id) ?? false;
+        pendingPauseShapeRef.current.delete(outdatedChunk.id);
+
+        let rawReview: Awaited<ReturnType<typeof validateChunkAudioQuality>>;
+        let nextDuration = outdatedChunk.durationSec;
+        let nextLead = outdatedChunk.leadingSilenceMs;
+        let nextTrail = outdatedChunk.trailingSilenceMs;
+
+        if (needsDeferredShape && outdatedChunk.audioFilePath) {
+          const fused = await shapeAndValidateChunkAudioQuality(outdatedChunk, {
+            language: lang,
+            speed,
+            asrModelId: currentAsrModel,
+            projectId: "current",
+            punctuationPauses: loadStoredTtsSettings().pauses,
+            majorAlreadySplit,
+          });
+          if (fused.shaped && outdatedChunk.audioFilePath) {
+            const oldUrl = lazyBlobUrlCacheRef.current.get(outdatedChunk.audioFilePath);
+            if (oldUrl) {
+              try {
+                URL.revokeObjectURL(oldUrl);
+              } catch {
+                // ignore
+              }
+              lazyBlobUrlCacheRef.current.delete(outdatedChunk.audioFilePath);
+            }
+          }
+          if (typeof fused.durationSec === "number" && fused.durationSec > 0) {
+            nextDuration = fused.durationSec;
+          }
+          if (typeof fused.leadingSilenceMs === "number") {
+            nextLead = fused.leadingSilenceMs;
+          }
+          if (typeof fused.trailingSilenceMs === "number") {
+            nextTrail = fused.trailingSilenceMs;
+          }
+          rawReview = fused.review;
+        } else {
+          rawReview = await validateChunkAudioQuality(outdatedChunk, lang, undefined, speed, currentAsrModel);
+        }
+
+        const updatedSig = getChunkAudioSignature({ ...outdatedChunk, durationSec: nextDuration });
         const review = resolveAutoRevalidatedReview(
           outdatedChunk.qualityReview,
-          rawReview,
+          { ...rawReview, audioSignature: updatedSig },
           currentAsrModel,
-          audioSig
+          updatedSig
         );
 
         inFlightValidationsRef.current.delete(inFlightKey);
@@ -764,7 +928,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
               c.text === outdatedChunk.text &&
               getChunkAudioSignature(c) === audioSig
             ) {
-              return { ...c, qualityReview: review };
+              return {
+                ...c,
+                durationSec: nextDuration,
+                ...(typeof nextLead === "number" ? { leadingSilenceMs: nextLead } : {}),
+                ...(typeof nextTrail === "number" ? { trailingSilenceMs: nextTrail } : {}),
+                qualityReview: review,
+              };
             }
             return c;
           })
@@ -929,7 +1099,7 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       await batchQueueExecutor.runBatch(
         targetIds,
         {
-          concurrency: 1,
+          concurrency: isOnlineBatch ? 3 : 1,
           onWorkerChange: (_active, pending) => {
             setPendingItems(pending ?? 0);
           },
@@ -943,7 +1113,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
                   : c
               )
             );
-            const res = await synthesizeChunkCore(target, batchVoiceSnapshot, (s) => setProgressStage(s), batchAdvancedSettings);
+            const res = await synthesizeChunkCore(
+              target,
+              batchVoiceSnapshot,
+              (s) => setProgressStage(s),
+              batchAdvancedSettings,
+              { deferPauseShaping: true, skipBlobRead: deferQc }
+            );
             await processSynthesizedChunkWithQc(
               target,
               res,
@@ -951,7 +1127,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
               (readyChunk) => {
                 if (!firstFinishedChunk) {
                   firstFinishedChunk = readyChunk;
-                  onPlayChunk?.(readyChunk);
+                  if (!readyChunk.audioUrl && readyChunk.audioFilePath) {
+                    void resolveLazyBlobUrl(readyChunk.audioFilePath)
+                      .then((url) => onPlayChunk?.(url ? { ...readyChunk, audioUrl: url } : readyChunk))
+                      .catch(() => onPlayChunk?.(readyChunk));
+                  } else {
+                    onPlayChunk?.(readyChunk);
+                  }
                 }
               },
               deferQc
@@ -1032,7 +1214,7 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       await batchQueueExecutor.runBatch(
         targetIds,
         {
-          concurrency: 1,
+          concurrency: isOnlineBatch ? 3 : 1,
           onWorkerChange: (_active, pending) => {
             setPendingItems(pending ?? 0);
           },
@@ -1046,7 +1228,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
                   : c
               )
             );
-            const res = await synthesizeChunkCore(target, batchVoiceSnapshot, (s) => setProgressStage(s), batchAdvancedSettings);
+            const res = await synthesizeChunkCore(
+              target,
+              batchVoiceSnapshot,
+              (s) => setProgressStage(s),
+              batchAdvancedSettings,
+              { deferPauseShaping: true, skipBlobRead: deferQc }
+            );
             await processSynthesizedChunkWithQc(
               target,
               res,
@@ -1054,7 +1242,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
               (readyChunk) => {
                 if (!firstFinishedChunk) {
                   firstFinishedChunk = readyChunk;
-                  onPlayChunk?.(readyChunk);
+                  if (!readyChunk.audioUrl && readyChunk.audioFilePath) {
+                    void resolveLazyBlobUrl(readyChunk.audioFilePath)
+                      .then((url) => onPlayChunk?.(url ? { ...readyChunk, audioUrl: url } : readyChunk))
+                      .catch(() => onPlayChunk?.(readyChunk));
+                  } else {
+                    onPlayChunk?.(readyChunk);
+                  }
                 }
               },
               deferQc
@@ -1135,7 +1329,7 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       await batchQueueExecutor.runBatch(
         targetIds,
         {
-          concurrency: 1,
+          concurrency: isOnlineBatch ? 3 : 1,
           onWorkerChange: (_active, pending) => {
             setPendingItems(pending ?? 0);
           },
@@ -1149,7 +1343,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
                   : c
               )
             );
-            const res = await synthesizeChunkCore(target, batchVoiceSnapshot, (s) => setProgressStage(s), batchAdvancedSettings);
+            const res = await synthesizeChunkCore(
+              target,
+              batchVoiceSnapshot,
+              (s) => setProgressStage(s),
+              batchAdvancedSettings,
+              { deferPauseShaping: true, skipBlobRead: deferQc }
+            );
             await processSynthesizedChunkWithQc(
               target,
               res,
@@ -1157,7 +1357,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
               (readyChunk) => {
                 if (!firstFinishedChunk) {
                   firstFinishedChunk = readyChunk;
-                  onPlayChunk?.(readyChunk);
+                  if (!readyChunk.audioUrl && readyChunk.audioFilePath) {
+                    void resolveLazyBlobUrl(readyChunk.audioFilePath)
+                      .then((url) => onPlayChunk?.(url ? { ...readyChunk, audioUrl: url } : readyChunk))
+                      .catch(() => onPlayChunk?.(readyChunk));
+                  } else {
+                    onPlayChunk?.(readyChunk);
+                  }
                 }
               },
               deferQc
@@ -1245,6 +1451,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
     let firstFinishedChunk: ChunkItem | null = null;
     const targetIds = targetChunks.map((c) => c.id);
     const deferQc = targetIds.length > 1;
+    const resolvedLocalEngine = !isOnlineBatch ? (resolveLocalEngine(batchEngineOrModel)?.engine ?? null) : null;
+    const isGpuMiniBatchEligible =
+      !isOnlineBatch &&
+      targetIds.length >= 2 &&
+      (generationVoiceSnapshot.provider === "local" || generationVoiceSnapshot.provider === "clone") &&
+      (resolvedLocalEngine === "omnivoice" || resolvedLocalEngine === "qwen");
+    const prefetchedSynthMap = new Map<string, SynthesisCoreResult>();
     setBatchTotal(targetIds.length);
     setPendingItems(targetIds.length);
 
@@ -1252,21 +1465,84 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
       await batchQueueExecutor.runBatch(
         targetIds,
         {
-          concurrency: 1,
+          concurrency: isOnlineBatch ? 3 : 1,
           onWorkerChange: (_active, pending) => {
             setPendingItems(pending ?? 0);
           },
-          processItem: async (chunkId) => {
+          processItem: async (chunkId, index) => {
             const target = targetChunks.find((c) => c.id === chunkId) || chunks.find((c) => c.id === chunkId);
             if (!target) return;
-            setChunks((prev) =>
-              prev.map((c) =>
-                c.id === chunkId
-                  ? { ...c, status: "generating", errorMessage: undefined }
-                  : c
-              )
-            );
-            const res = await synthesizeChunkCore(target, generationVoiceSnapshot, (s) => setProgressStage(s), batchAdvancedSettings);
+
+            let res: SynthesisCoreResult;
+            const prefetched = prefetchedSynthMap.get(chunkId);
+            if (prefetched) {
+              prefetchedSynthMap.delete(chunkId);
+              res = prefetched;
+            } else {
+              let handledByMiniBatch = false;
+              let miniBatchFirstRes: SynthesisCoreResult | null = null;
+              if (isGpuMiniBatchEligible) {
+                const candidateIds = targetIds.slice(index, Math.min(targetIds.length, index + 3));
+                const batchTargets = candidateIds
+                  .filter((id) => !prefetchedSynthMap.has(id))
+                  .map((id) => targetChunks.find((c) => c.id === id) || chunks.find((c) => c.id === id))
+                  .filter((c): c is ChunkItem => Boolean(c));
+                if (batchTargets.length >= 2) {
+                  const batchIdSet = new Set(batchTargets.map((c) => c.id));
+                  setChunks((prev) =>
+                    prev.map((c) =>
+                      batchIdSet.has(c.id)
+                        ? { ...c, status: "generating", errorMessage: undefined }
+                        : c
+                    )
+                  );
+                  try {
+                    const batchResults = await synthesizeSpeechBatchCore(
+                      batchTargets.map((c) => ({ id: c.id, text: c.text })),
+                      generationVoiceSnapshot,
+                      {
+                        scope: "tts",
+                        punctuationPauses: loadStoredTtsSettings().pauses,
+                        asrModelId: currentAsrModel,
+                        advancedSettings: batchAdvancedSettings,
+                        deferPauseShaping: true,
+                        skipBlobRead: deferQc,
+                        onProgress: (pct, stage) => setProgressStage(`${stage} (${pct}%)`),
+                      }
+                    );
+                    for (let k = 1; k < batchTargets.length; k++) {
+                      prefetchedSynthMap.set(batchTargets[k].id, batchResults[k]);
+                    }
+                    miniBatchFirstRes = batchResults[0];
+                    handledByMiniBatch = true;
+                  } catch (batchSliceErr) {
+                    const maybeCode = (batchSliceErr as { code?: unknown })?.code;
+                    if (maybeCode === "CANCELLED" || batchQueueExecutor.isQueueCancelled()) {
+                      throw batchSliceErr;
+                    }
+                  }
+                }
+              }
+
+              if (handledByMiniBatch && miniBatchFirstRes) {
+                res = miniBatchFirstRes;
+              } else {
+                setChunks((prev) =>
+                  prev.map((c) =>
+                    c.id === chunkId
+                      ? { ...c, status: "generating", errorMessage: undefined }
+                      : c
+                  )
+                );
+                res = await synthesizeChunkCore(
+                  target,
+                  generationVoiceSnapshot,
+                  (s) => setProgressStage(s),
+                  batchAdvancedSettings,
+                  { deferPauseShaping: true, skipBlobRead: deferQc }
+                );
+              }
+            }
             await processSynthesizedChunkWithQc(
               target,
               res,
@@ -1274,7 +1550,13 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
               (readyChunk) => {
                 if (!firstFinishedChunk) {
                   firstFinishedChunk = readyChunk;
-                  onPlayChunk?.(readyChunk);
+                  if (!readyChunk.audioUrl && readyChunk.audioFilePath) {
+                    void resolveLazyBlobUrl(readyChunk.audioFilePath)
+                      .then((url) => onPlayChunk?.(url ? { ...readyChunk, audioUrl: url } : readyChunk))
+                      .catch(() => onPlayChunk?.(readyChunk));
+                  } else {
+                    onPlayChunk?.(readyChunk);
+                  }
                 }
               },
               deferQc
@@ -1369,7 +1651,7 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
 
     // Invalidate cached master audio if ready chunks changed
     const currentSig = readyChunks
-      .map((c) => `${c.id}_${c.status}_${c.audioUrl || ""}_${c.durationSec}`)
+      .map((c) => `${c.id}_${c.status}_${c.audioFilePath || c.audioUrl || ""}_${c.durationSec}`)
       .join("|");
     if (lastChunksSignatureRef.current !== currentSig) {
       lastChunksSignatureRef.current = currentSig;
@@ -1389,7 +1671,14 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
             .trim()
             .replace(/\s+/g, "_") || "Audio";
 
-        const result = await assembleMasterAudioAsync(readyChunks, {
+        const hydratedReadyChunks = await Promise.all(
+          readyChunks.map(async (c) => {
+            if (c.audioUrl || !c.audioFilePath) return c;
+            const url = await resolveLazyBlobUrl(c.audioFilePath).catch(() => "");
+            return url ? { ...c, audioUrl: url } : c;
+          })
+        );
+        const result = await assembleMasterAudioAsync(hydratedReadyChunks, {
           projectTitle: safeTitle,
           punctuationPauses: ttsSettings.pauses,
         });
@@ -1499,12 +1788,26 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
         let exportedTargetLang = "vi";
         let translationExportError: string | null = null;
 
-        const concatInputs = sortedChunks.map((c, i) => ({
-          path: c.audioFilePath!,
-          gapAfterMs: chunkPausesMs[i] || 0,
-        }));
+        const concatInputs = sortedChunks.map((c, i) => {
+          const isLast = i === sortedChunks.length - 1;
+          const targetPauseMs = !isLast
+            ? getTargetPauseMs(c.text, ttsSettings.pauses, c.pauseAfterMs)
+            : undefined;
+          return {
+            path: c.audioFilePath!,
+            gapAfterMs: chunkPausesMs[i] || 0,
+            ...(typeof targetPauseMs === "number" ? { targetPauseMs } : {}),
+          };
+        });
+        const needsPrecisionTrim = sortedChunks.some((c, i) => {
+          if (i >= sortedChunks.length - 1) return false;
+          const targetMs = concatInputs[i].targetPauseMs;
+          if (typeof targetMs !== "number") return false;
+          const edgeMs = (c.trailingSilenceMs ?? 0) + (sortedChunks[i + 1]?.leadingSilenceMs ?? 0);
+          return edgeMs > targetMs + 30;
+        });
 
-        const fastWav = !isMp3 ? await concatPcmWavsFast(concatInputs, chosenPath) : null;
+        const fastWav = !isMp3 && !needsPrecisionTrim ? await concatPcmWavsFast(concatInputs, chosenPath) : null;
         let assembleRes: {
           durationSec?: number;
           segments?: { index: number; startSec: number; endSec: number; durationSec: number }[];

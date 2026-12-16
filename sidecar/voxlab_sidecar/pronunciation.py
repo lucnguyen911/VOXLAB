@@ -233,6 +233,40 @@ VERIFIED_LETTER_NAME_MAP: dict[str, set[str]] = {
 }
 
 
+_NUMERIC_RANGE_FOLLOWERS: set[str] = {
+    "minute", "minutes", "min", "mins", "hour", "hours", "hr", "hrs",
+    "second", "seconds", "sec", "secs", "day", "days", "week", "weeks",
+    "month", "months", "year", "years", "yr", "yrs", "mile", "miles",
+    "km", "kilometer", "kilometers", "meter", "meters", "foot", "feet",
+    "ft", "inch", "inches", "pound", "pounds", "lb", "lbs", "ton", "tons",
+    "kg", "dollar", "dollars", "cent", "cents", "percent", "kwh", "kw",
+    "mw", "gw", "times", "degree", "degrees", "mpg", "mph", "people",
+    "passenger", "passengers", "seat", "seats", "truck", "trucks",
+    "vehicle", "vehicles", "car", "cars", "unit", "units", "billion",
+    "million", "thousand", "hundred", "fold",
+}
+
+_NUMERIC_RANGE_PREDECESSORS: set[str] = {
+    "between", "from", "about", "roughly", "around", "approximately",
+    "within", "every", "aged", "ages", "takes", "lasts", "public", "law",
+    "section", "rule", "bill", "act", "item", "part", "step", "page",
+    "pages", "chapter", "chapters", "figure", "figures", "line", "lines",
+    "years", "score", "won", "lost", "beat", "defeated",
+}
+
+
+def is_hyphen_number_range_context(prev_word: str, next_word: str, raw_after: str = "") -> bool:
+    """True when a hyphenated number pair (`A-B`) denotes an interval/range or statutory code
+    ('10-15 minutes', '10-15%', 'Public Law 119-21') rather than a model/cell number ('46-80 cells')."""
+    if raw_after.startswith("%"):
+        return True
+    nxt = next_word.lower().strip(".,;:!?\"'()")
+    if nxt in _NUMERIC_RANGE_FOLLOWERS:
+        return True
+    prv = prev_word.lower().strip(".,;:!?\"'()")
+    return prv in _NUMERIC_RANGE_PREDECESSORS
+
+
 @dataclass
 class PronunciationMappingEntry:
     source_span: str
@@ -740,6 +774,21 @@ def prepare_spoken_text_and_mapping(
                     forbidden_words=[],
                 )
                 claimed_spans.append((v_start, v_end, v_spoken, v_entry))
+
+    # Step 3b: Normalize non-range hyphenated number codes (e.g. "46-80 cells" -> "46 80 cells")
+    # in English spokenText so TTS engines don't misread '-' as 'to' while preserving sourceText.
+    if lang_code == "en":
+        for hm in re.finditer(r"(?<![\w$€£¥.\-/])(\d{2,3})-(\d{2,3})(?![\w%.\-/])", text):
+            hs, he = hm.start(), hm.end()
+            if _overlaps(hs, he):
+                continue
+            prev_match = re.search(r"(\S+)\s+$", text[:hs])
+            next_match = re.match(r"^\s+(\S+)", text[he:])
+            prev_w = prev_match.group(1) if prev_match else ""
+            next_w = next_match.group(1) if next_match else ""
+            raw_after = text[he : he + 2]
+            if not is_hyphen_number_range_context(prev_w, next_w, raw_after):
+                claimed_spans.append((hs, he, f"{hm.group(1)} {hm.group(2)}", None))
 
     # Step 4: Scan tokens across full text so contextual lookahead is preserved even near user rules
     tokens = list(_TOKEN_SCAN_RE.finditer(text))

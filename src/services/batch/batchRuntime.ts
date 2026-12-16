@@ -290,3 +290,61 @@ export async function concatPcmWavsFast(
     return null;
   }
 }
+
+/**
+ * Executes `worker(item, index)` over `items` with bounded concurrency (`<= concurrency`).
+ * When `concurrency <= 1`, executes strictly sequentially. Aborts cleanly on cancellation or first error.
+ */
+export async function runBoundedPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+  controls?: {
+    isCancelled?: () => boolean;
+    waitIfPaused?: () => Promise<void>;
+  }
+): Promise<{ cancelled: boolean }> {
+  const limit = Math.max(1, Math.floor(concurrency || 1));
+  if (items.length === 0) return { cancelled: false };
+  if (limit === 1) {
+    for (let i = 0; i < items.length; i++) {
+      if (controls?.isCancelled?.()) return { cancelled: true };
+      await worker(items[i], i);
+      if (i + 1 < items.length) {
+        await controls?.waitIfPaused?.();
+        if (controls?.isCancelled?.()) return { cancelled: true };
+      }
+    }
+    return { cancelled: Boolean(controls?.isCancelled?.()) };
+  }
+
+  let nextIdx = 0;
+  let aborted = false;
+  let firstError: unknown = null;
+
+  const runner = async () => {
+    while (!aborted) {
+      await controls?.waitIfPaused?.();
+      if (controls?.isCancelled?.() || aborted) return;
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      try {
+        await worker(items[idx], idx);
+      } catch (err) {
+        if (firstError === null) {
+          firstError = err;
+        }
+        aborted = true;
+        return;
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => runner())
+  );
+  if (firstError !== null) {
+    throw firstError;
+  }
+  return { cancelled: Boolean(controls?.isCancelled?.()) };
+}

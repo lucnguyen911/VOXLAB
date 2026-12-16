@@ -71,6 +71,10 @@ class TtsEngineAdapter:
         """Return mono float waveform and its sample rate. Single blocking engine call."""
         raise NotImplementedError
 
+    def synthesize_batch(self, reqs: list[SynthesisRequest]) -> list[tuple[np.ndarray, int]]:
+        """Batch-synthesize multiple requests. Adapters that support native GPU batching override this."""
+        return [self.synthesize(r) for r in reqs]
+
     def unload(self) -> None:
         raise NotImplementedError
 

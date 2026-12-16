@@ -5,6 +5,9 @@ zero-shot voice cloning, so a reference clip and its transcript are mandatory.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import os
+import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -68,13 +71,55 @@ class QwenTtsAdapter(TtsEngineAdapter):
         "speech_tokenizer/config.json",
     )
 
+    _VOICE_PROMPT_CACHE_MAX = 16
+
     def __init__(self) -> None:
         self._model = None
         self.device: str | None = None
+        self._voice_prompt_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._prompt_cache_lock = threading.Lock()
 
     @property
     def loaded(self) -> bool:
         return self._model is not None
+
+    def _get_or_create_voice_prompt(
+        self,
+        ref_audio_path: str,
+        ref_text: str | None,
+        x_vector_only_mode: bool,
+    ) -> Any | None:
+        if self._model is None or not hasattr(self._model, "create_voice_clone_prompt"):
+            return None
+        try:
+            abs_path = os.path.abspath(ref_audio_path)
+            st = os.stat(abs_path)
+            cache_key = (
+                abs_path,
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                (ref_text or ""),
+                bool(x_vector_only_mode),
+            )
+        except OSError:
+            return None
+
+        with self._prompt_cache_lock:
+            if cache_key in self._voice_prompt_cache:
+                self._voice_prompt_cache.move_to_end(cache_key)
+                return self._voice_prompt_cache[cache_key]
+
+        prompt_items = self._model.create_voice_clone_prompt(
+            ref_audio=ref_audio_path,
+            ref_text=ref_text,
+            x_vector_only_mode=x_vector_only_mode,
+        )
+        with self._prompt_cache_lock:
+            self._voice_prompt_cache[cache_key] = prompt_items
+            self._voice_prompt_cache.move_to_end(cache_key)
+            while len(self._voice_prompt_cache) > self._VOICE_PROMPT_CACHE_MAX:
+                self._voice_prompt_cache.popitem(last=False)
+        return prompt_items
 
     def load(self, model_dir: str, device: str) -> dict[str, Any]:
         if device != "cuda" or not cuda_available():
@@ -102,17 +147,77 @@ class QwenTtsAdapter(TtsEngineAdapter):
         x_vec = extra.get("x_vector_only_mode", extra.get("xVectorOnlyMode"))
         x_vector_only_mode = bool(x_vec) if x_vec is not None else False
 
-        wavs, sr = self._model.generate_voice_clone(
-            text=req.text,
-            language=language,
-            ref_audio=req.ref_audio_path,
-            ref_text=req.ref_text,
-            x_vector_only_mode=x_vector_only_mode,
-            **kwargs,
+        prompt_items = (
+            self._get_or_create_voice_prompt(req.ref_audio_path, req.ref_text, x_vector_only_mode)
+            if req.ref_audio_path
+            else None
         )
+        if prompt_items is not None:
+            wavs, sr = self._model.generate_voice_clone(
+                text=req.text,
+                language=language,
+                voice_clone_prompt=prompt_items,
+                **kwargs,
+            )
+        else:
+            wavs, sr = self._model.generate_voice_clone(
+                text=req.text,
+                language=language,
+                ref_audio=req.ref_audio_path,
+                ref_text=req.ref_text,
+                x_vector_only_mode=x_vector_only_mode,
+                **kwargs,
+            )
         return np.asarray(wavs[0], dtype=np.float32).reshape(-1), int(sr)
+
+    def synthesize_batch(self, reqs: list[SynthesisRequest]) -> list[tuple[np.ndarray, int]]:
+        import numpy as np
+
+        if not reqs:
+            return []
+        if len(reqs) == 1:
+            return [self.synthesize(reqs[0])]
+
+        first = reqs[0]
+        first_extra = first.extra or {}
+        if not first.ref_audio_path or self._model is None or not hasattr(self._model, "create_voice_clone_prompt"):
+            return [self.synthesize(r) for r in reqs]
+        if not all(
+            (r.ref_audio_path == first.ref_audio_path and (r.ref_text or "") == (first.ref_text or "") and (r.extra or {}) == first_extra)
+            for r in reqs[1:]
+        ):
+            return [self.synthesize(r) for r in reqs]
+
+        kwargs: dict[str, Any] = {}
+        apply_clamped_extra(kwargs, first_extra, _QWEN_EXTRA_SPECS)
+        x_vec = first_extra.get("x_vector_only_mode", first_extra.get("xVectorOnlyMode"))
+        x_vector_only_mode = bool(x_vec) if x_vec is not None else False
+
+        prompt_items = self._get_or_create_voice_prompt(first.ref_audio_path, first.ref_text, x_vector_only_mode)
+        if prompt_items is None:
+            return [self.synthesize(r) for r in reqs]
+
+        # Qwen requires 1 VoiceClonePromptItem per text element in batch mode
+        expanded_prompt = list(prompt_items) * len(reqs) if len(prompt_items) == 1 else list(prompt_items)
+        languages = [LANGUAGE_NAMES.get(r.language, "Auto") if r.language else "Auto" for r in reqs]
+        try:
+            wavs, sr = self._model.generate_voice_clone(
+                text=[r.text for r in reqs],
+                language=languages,
+                voice_clone_prompt=expanded_prompt,
+                **kwargs,
+            )
+            sr_int = int(sr)
+            return [(np.asarray(w, dtype=np.float32).reshape(-1), sr_int) for w in wavs]
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                release_torch_memory()
+                return [self.synthesize(r) for r in reqs]
+            raise
 
     def unload(self) -> None:
         self._model = None
         self.device = None
+        with self._prompt_cache_lock:
+            self._voice_prompt_cache.clear()
         release_torch_memory()

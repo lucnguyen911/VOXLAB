@@ -84,6 +84,10 @@ export interface EnforcePunctuationPausesResult {
   reason?: string;
 }
 
+export interface ShapeAndValidateResult extends EnforcePunctuationPausesResult {
+  quality: AudioQualityValidationResult;
+}
+
 export interface AsrSegment {
   id: number;
   startSec: number;
@@ -102,6 +106,7 @@ export interface TranscribeResult {
 export interface AssembleInput {
   path: string;
   gapAfterMs?: number;
+  targetPauseMs?: number;
   startSec?: number;
 }
 
@@ -287,7 +292,9 @@ export class LocalAiServices {
     this.loadedTts = { runtime: caps.runtime, key };
   }
 
-  async synthesize(req: SynthesizeRequest): Promise<SynthesizeResult> {
+  private async _buildSynthesizeParams(
+    req: SynthesizeRequest
+  ): Promise<{ caps: TtsEngineCapabilities; params: Record<string, unknown> }> {
     const { caps, ref, language } = this.resolveEngine(
       req.model,
       req.voiceId,
@@ -375,6 +382,11 @@ export class LocalAiServices {
     if (req.punctuationPauses) {
       params.punctuationPauses = req.punctuationPauses;
     }
+    return { caps, params };
+  }
+
+  async synthesize(req: SynthesizeRequest): Promise<SynthesizeResult> {
+    const { caps, params } = await this._buildSynthesizeParams(req);
 
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.ensureTtsLoaded(caps, req.onProgress);
@@ -394,6 +406,115 @@ export class LocalAiServices {
       }
     }
     throw new AiError("INTERNAL", "unreachable");
+  }
+
+  async synthesizeBatch(
+    reqs: SynthesizeRequest[],
+    onProgress?: (pct: number, stage: string) => void
+  ): Promise<SynthesizeResult[]> {
+    if (reqs.length === 0) return [];
+    if (reqs.length === 1) return [await this.synthesize(reqs[0])];
+
+    const built: Array<{ caps: TtsEngineCapabilities; params: Record<string, unknown> }> = [];
+    for (const req of reqs) {
+      built.push(await this._buildSynthesizeParams(req));
+    }
+
+    const first = built[0];
+    const firstAdvKey = JSON.stringify(first.params.advancedSettings ?? null);
+    const eligible =
+      (first.caps.engine === "omnivoice" || first.caps.engine === "qwen") &&
+      built.every(
+        (b) =>
+          b.caps.engine === first.caps.engine &&
+          b.caps.runtime === first.caps.runtime &&
+          b.params.voiceId === first.params.voiceId &&
+          b.params.language === first.params.language &&
+          b.params.sampleRate === first.params.sampleRate &&
+          b.params.refAudioPath === first.params.refAudioPath &&
+          b.params.refText === first.params.refText &&
+          JSON.stringify(b.params.advancedSettings ?? null) === firstAdvKey
+      );
+
+    if (!eligible) {
+      const seq: SynthesizeResult[] = [];
+      for (const req of reqs) {
+        seq.push(await this.synthesize(req));
+      }
+      return seq;
+    }
+
+    const BATCH_SIZE = 3;
+    const allResults: SynthesizeResult[] = [];
+    for (let offset = 0; offset < built.length; offset += BATCH_SIZE) {
+      const slice = built.slice(offset, offset + BATCH_SIZE);
+      if (slice.length === 1) {
+        allResults.push(await this.synthesize(reqs[offset]));
+        continue;
+      }
+
+      const head = slice[0].params;
+      const caps = slice[0].caps;
+      const batchParams: Record<string, unknown> = {
+        engine: head.engine,
+      };
+      for (const k of [
+        "language",
+        "voiceId",
+        "refAudioPath",
+        "refText",
+        "speed",
+        "sampleRate",
+        "advancedSettings",
+        "pronunciationRules",
+        "punctuationPauses",
+      ] as const) {
+        if (head[k] !== undefined) batchParams[k] = head[k];
+      }
+      batchParams.items = slice.map((s) => ({
+        text: s.params.text,
+        outputPath: s.params.outputPath,
+        ...(s.params.speed !== undefined ? { speed: s.params.speed } : {}),
+        ...(s.params.pronunciationRules ? { pronunciationRules: s.params.pronunciationRules } : {}),
+      }));
+
+      let handled = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await this.ensureTtsLoaded(caps, onProgress);
+        try {
+          const resp = await this.call<{ results?: SynthesizeResult[] }>(
+            caps.runtime,
+            "tts.synthesize_batch",
+            batchParams,
+            onProgress
+          );
+          if (Array.isArray(resp?.results) && resp.results.length === slice.length) {
+            allResults.push(...resp.results);
+            handled = true;
+          }
+          break;
+        } catch (e) {
+          const err = AiError.from(e);
+          if (attempt === 0 && err.code === "MODEL_NOT_LOADED") {
+            this.loadedTts = null;
+            continue;
+          }
+          if (err.code === "SIDECAR_CRASHED" || err.code === "CANCELLED") this.loadedTts = null;
+          if (err.code === "UNKNOWN_METHOD") {
+            break;
+          }
+          throw err;
+        }
+      }
+
+      if (!handled) {
+        for (let k = 0; k < slice.length; k++) {
+          allResults.push(await this.synthesize(reqs[offset + k]));
+        }
+      }
+    }
+
+    return allResults;
   }
 
   async transcribe(audioPath: string, language: string | "auto", wordTimestamps: boolean,
@@ -481,6 +602,54 @@ export class LocalAiServices {
           modelsDir: s.modelsDir,
           modelId: effectiveModel,
           asrModelId: effectiveModel,
+        },
+        onProgress
+      );
+    };
+    const next = this.pauseShapeQueue.then(run, run);
+    this.pauseShapeQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async shapeAndValidateAudio(
+    params: {
+      audioPath: string;
+      text: string;
+      punctuationPauses?: PunctuationPauses;
+      language?: string;
+      speed?: number;
+      majorAlreadySplit?: boolean;
+      asrModelId?: string;
+      pronunciationRules?: PronunciationRule[];
+      pronunciationMapping?: PronunciationMappingEntry[];
+      projectId?: string;
+    },
+    onProgress?: (pct: number, stage: string) => void
+  ): Promise<ShapeAndValidateResult> {
+    const run = async (): Promise<ShapeAndValidateResult> => {
+      const s = this.settings();
+      const effectiveModel = normalizeWhisperModelId(
+        params.asrModelId || s.asrModelId || "large-v3-turbo"
+      );
+      const effRules = params.pronunciationRules ?? getEffectiveRules(params.projectId);
+      return this.call<ShapeAndValidateResult>(
+        "core",
+        "audio.shape_and_validate",
+        {
+          audioPath: params.audioPath,
+          text: params.text,
+          ...(params.punctuationPauses ? { punctuationPauses: params.punctuationPauses } : {}),
+          language: params.language || "auto",
+          speed: typeof params.speed === "number" ? params.speed : 1.0,
+          majorAlreadySplit: Boolean(params.majorAlreadySplit),
+          modelsDir: s.modelsDir,
+          modelId: effectiveModel,
+          asrModelId: effectiveModel,
+          pronunciationRules: effRules,
+          ...(params.pronunciationMapping ? { pronunciationMapping: params.pronunciationMapping } : {}),
         },
         onProgress
       );

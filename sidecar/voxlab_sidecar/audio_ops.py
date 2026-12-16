@@ -5,8 +5,10 @@ Replaces the frontend placeholders (sine-wave master, fake MP3 bytes). All write
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import os
+import threading
 from typing import Any
 
 import numpy as np
@@ -95,6 +97,171 @@ def apply_clarity_time_stretch(audio: np.ndarray, sr: int, rate: float = 0.95) -
         return np.clip(out, -1.0, 1.0).astype(np.float32)
 
 
+def _is_narrowband_squeak(wave_arr: np.ndarray, sr: int) -> bool:
+    """True when a short burst's energy is concentrated in a narrow high-frequency tonal band
+    (e.g. 3–7 kHz neural vocoder whistle/squeak) rather than broadband speech or a normal fricative.
+    """
+    if sr <= 0 or wave_arr.size < 64:
+        return False
+    win = wave_arr * np.hanning(wave_arr.size)
+    spec = np.abs(np.fft.rfft(win)) ** 2
+    freqs = np.fft.rfftfreq(wave_arr.size, d=1.0 / sr)
+    tot = float(np.sum(spec))
+    if tot <= 1e-18:
+        return False
+    hf_ratio = float(np.sum(spec[freqs >= 2800.0]) / tot)
+    if hf_ratio < 0.72:
+        return False
+    peak_freq = float(freqs[int(np.argmax(spec))])
+    if peak_freq < 2600.0:
+        return False
+    band_power = float(np.sum(spec[(freqs >= peak_freq - 250.0) & (freqs <= peak_freq + 250.0)]) / tot)
+    return band_power >= 0.42
+
+
+def clean_isolated_squeak_artifacts(
+    audio: np.ndarray,
+    sr: int,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Removes short isolated vocoder squeaks/hisses (e.g. 15-110ms narrowband bursts) in:
+    1) Trailing silence at chunk end (>= 120ms/160ms silence after last sustained speech).
+    2) Long internal silences (>= 320ms, bounded by >= 110ms silence on both sides).
+    Preserves real final consonants (< 120ms stop closures) and normal spoken words.
+    """
+    mono = np.ascontiguousarray(audio, dtype=np.float32)
+    if mono.ndim > 1:
+        mono = mono.mean(axis=1)
+    if mono.size == 0 or sr <= 0 or mono.size < int(0.4 * sr):
+        return mono, {"trailingCleaned": False, "internalCleaned": 0}
+
+    peak = float(np.max(np.abs(mono)))
+    if peak < 1e-4:
+        return mono, {"trailingCleaned": False, "internalCleaned": 0}
+
+    frame_len = max(1, int(round(0.010 * sr)))  # 10ms
+    n_frames = mono.size // frame_len
+    if n_frames < 20:
+        return mono, {"trailingCleaned": False, "internalCleaned": 0}
+
+    frames = mono[: n_frames * frame_len].reshape(n_frames, frame_len)
+    f_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    sil_thresh = max(0.0015, min(0.0040, peak * 0.014))
+    active = f_rms >= sil_thresh
+    if not np.any(active):
+        return mono, {"trailingCleaned": False, "internalCleaned": 0}
+
+    ref_rms = float(np.percentile(f_rms[active], 75))
+    sustained_thresh = max(sil_thresh * 3.0, ref_rms * 0.16)
+
+    # Segment contiguous active islands
+    islands: list[tuple[int, int]] = []
+    in_isl = False
+    st_f = 0
+    for idx_f, is_act in enumerate(active):
+        if is_act and not in_isl:
+            in_isl = True
+            st_f = idx_f
+        elif not is_act and in_isl:
+            in_isl = False
+            islands.append((st_f, idx_f))
+    if in_isl:
+        islands.append((st_f, n_frames))
+
+    if not islands:
+        return mono, {"trailingCleaned": False, "internalCleaned": 0}
+
+    out = mono.copy()
+    fade_n = max(2, int(round(0.008 * sr)))
+    fade_out_curve = 0.5 * (1.0 + np.cos(np.pi * np.arange(fade_n, dtype=np.float32) / float(fade_n)))
+    fade_in_curve = fade_out_curve[::-1]
+
+    # Identify sustained speech islands vs tiny isolated bursts (never promote narrowband squeaks)
+    speech_indices = [
+        idx for idx, (a, b) in enumerate(islands)
+        if (b - a) >= 12
+        or (
+            float(np.max(f_rms[a:b])) >= sustained_thresh
+            and not (
+                (b - a) <= 11
+                and float(np.max(np.abs(out[a * frame_len : min(out.size, b * frame_len)]))) <= 0.22
+                and _is_narrowband_squeak(out[a * frame_len : min(out.size, b * frame_len)], sr)
+            )
+        )
+    ]
+    if not speech_indices:
+        return mono, {"trailingCleaned": False, "internalCleaned": 0}
+
+    # Pass A: Trailing isolated squeak/click after the last sustained speech island
+    trailing_cleaned = False
+    last_sp_idx = speech_indices[-1]
+    if last_sp_idx == len(islands) - 2:
+        prev_a, prev_b = islands[last_sp_idx]
+        tr_a, tr_b = islands[-1]
+        gap_frames = tr_a - prev_b
+        burst_frames = tr_b - tr_a
+        if 1 <= burst_frames <= 11 and gap_frames >= 12:
+            s0 = tr_a * frame_len
+            s1 = min(out.size, tr_b * frame_len)
+            b_wave = out[s0:s1]
+            b_pk = float(np.max(np.abs(b_wave))) if b_wave.size else 0.0
+            is_sq = _is_narrowband_squeak(b_wave, sr)
+            if b_pk <= 0.22 and (gap_frames >= 16 or (gap_frames >= 12 and is_sq)):
+                cut_s = max(prev_b * frame_len + frame_len, s0 - fade_n)
+                f_start = max(0, cut_s - fade_n)
+                if cut_s > f_start:
+                    seg_len = cut_s - f_start
+                    curve = 0.5 * (1.0 + np.cos(np.pi * np.arange(seg_len, dtype=np.float32) / float(seg_len)))
+                    out[f_start:cut_s] *= curve
+                out[cut_s:] = 0.0
+                trailing_cleaned = True
+
+    # Pass B: Isolated squeaks inside internal long silence regions
+    internal_cleaned = 0
+    first_sp_idx = speech_indices[0]
+    for idx in range(first_sp_idx + 1, last_sp_idx):
+        a, b = islands[idx]
+        burst_frames = b - a
+        if not (1 <= burst_frames <= 11):
+            continue
+        prev_end = islands[idx - 1][1]
+        next_start = islands[idx + 1][0]
+        pre_sil = a - prev_end
+        post_sil = next_start - b
+        if pre_sil < 11 or post_sil < 11 or (pre_sil + post_sil + burst_frames) < 32:
+            continue
+        s0 = max(0, a * frame_len)
+        s1 = min(out.size, b * frame_len)
+        b_wave = out[s0:s1]
+        if b_wave.size < 64:
+            continue
+        b_pk = float(np.max(np.abs(b_wave)))
+        if b_pk > 0.20:
+            continue
+        # Only mute clear high-frequency / narrowband vocoder artifacts (never normal low-freq filler words)
+        win_w = b_wave * np.hanning(b_wave.size)
+        spec = np.abs(np.fft.rfft(win_w)) ** 2
+        freqs = np.fft.rfftfreq(b_wave.size, d=1.0 / sr)
+        tot = float(np.sum(spec)) + 1e-18
+        hf_ratio = float(np.sum(spec[freqs >= 2800.0]) / tot)
+        if hf_ratio >= 0.75 or _is_narrowband_squeak(b_wave, sr):
+            m0 = max(prev_end * frame_len, s0 - fade_n)
+            m1 = min(next_start * frame_len, s1 + fade_n)
+            if m0 > prev_end * frame_len:
+                f0 = max(0, m0 - fade_n)
+                l0 = m0 - f0
+                if l0 > 1:
+                    out[f0:m0] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(l0, dtype=np.float32) / float(l0)))
+            if m1 < next_start * frame_len:
+                f1 = min(out.size, m1 + fade_n)
+                l1 = f1 - m1
+                if l1 > 1:
+                    out[m1:f1] *= 0.5 * (1.0 - np.cos(np.pi * np.arange(l1, dtype=np.float32) / float(l1)))
+            out[m0:m1] = 0.0
+            internal_cleaned += 1
+
+    return out, {"trailingCleaned": trailing_cleaned, "internalCleaned": internal_cleaned}
+
+
 def detect_and_filter_leading_artifact(
     audio: np.ndarray,
     sr: int,
@@ -155,12 +322,21 @@ def detect_and_filter_leading_artifact(
     if b_start < 0:
         return mono, {"action": "none", "confidence": "none"}
 
-    # Find the first sustained main speech nucleus onset
+    # Find the first sustained main speech nucleus onset (>= 50ms active within 100ms window
+    # so an isolated loud 20-40ms pre-speech squeak is never mistaken for word 1)
     main_start = -1
-    for f in range(b_start, min(num_frames - 1, b_start + 45)):
+    search_end = min(num_frames - 1, b_start + 55)
+    for f in range(b_start, search_end):
         if frame_rms[f] >= main_onset_thresh and frame_rms[f + 1] >= silence_thresh * 2.0:
-            main_start = f
-            break
+            win_end = min(num_frames, f + 10)
+            if int(np.sum(frame_rms[f:win_end] >= silence_thresh * 2.0)) >= 5:
+                main_start = f
+                break
+    if main_start < 0:
+        for f in range(b_start, search_end):
+            if frame_rms[f] >= main_onset_thresh and frame_rms[f + 1] >= silence_thresh * 2.0:
+                main_start = f
+                break
 
     # Need at least 30ms (3 frames) between b_start and main_start to have a pre-pulse + valley
     if main_start < 0 or (main_start - b_start) < 3:
@@ -280,8 +456,25 @@ def detect_and_filter_leading_artifact(
 
     # Protect real unvoiced sibilant/fricative consonants (/s/, /f/, /sh/, aspirated /t/)
     is_likely_initial_fricative = (zcr >= 0.22 and rel_rms_ratio >= 0.04) or (burst_dur_ms > 95.0)
+    ramp_frames = range(valley_end, speech_start)
+    has_consonant_in_ramp = any(
+        frame_zcr[k] >= 0.22 and frame_rms[k] >= silence_thresh
+        for k in ramp_frames
+    )
+    is_narrowband_sq = _is_narrowband_squeak(burst_slice, sr)
+    is_isolated_far_artifact = (
+        10.0 <= burst_dur_ms <= 110.0
+        and valley_dur_ms >= 130.0
+        and valley_rms <= silence_thresh * 1.25
+        and 0 <= (speech_start - valley_end) <= 3
+        and not has_consonant_in_ramp
+        and (
+            (rel_rms_ratio <= 0.30 and burst_peak <= 0.16)
+            or (is_narrowband_sq and rel_rms_ratio <= 0.55 and burst_peak <= 0.22)
+        )
+    )
 
-    is_high_confidence_artifact = (
+    is_high_confidence_artifact = is_isolated_far_artifact or (
         10.0 <= burst_dur_ms <= 95.0
         and valley_dur_ms >= 25.0
         and valley_rms <= silence_thresh * 1.25
@@ -655,6 +848,7 @@ def assemble(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, 
                     "speechOnsetSec": lead_info.get("speechOnsetSec"),
                     "message": lead_info.get("message", f"Phát hiện xung âm nghi vấn đầu đoạn {i + 1}."),
                 })
+            clip, _squeak_info = clean_isolated_squeak_artifacts(clip, sr)
             clip, seam_info = normalize_internal_breath_seams(
                 clip, sr, max_allowed_pause_sec=assemble_max_pause
             )
@@ -664,11 +858,41 @@ def assemble(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, 
             lead_trims.append(lead_trim_sec)
             seam_cuts.append(list(seam_info.get("cuts") or []))
 
-        for i, (item, clip) in enumerate(zip(inputs, processed_clips)):
+        safety_pad_samples = max(1, int(round(0.025 * sr)))
+        for i in range(len(inputs)):
+            item = inputs[i]
+            clip = processed_clips[i]
             raw_gap_ms = float(item.get("gapAfterMs") or 0)
+            target_pause_raw = item.get("targetPauseMs")
+            if i < len(processed_clips) - 1 and isinstance(target_pause_raw, (int, float)):
+                target_pause_ms = max(0.0, min(5000.0, float(target_pause_raw)))
+                cur_trail_ms = float(edge_metrics[i].get("trailingSilenceMs") or 0.0)
+                next_lead_ms = float(edge_metrics[i + 1].get("leadingSilenceMs") or 0.0)
+                existing_edge_ms = cur_trail_ms + next_lead_ms
+                if existing_edge_ms > target_pause_ms + 30.0:
+                    target_samples = int(round((target_pause_ms / 1000.0) * sr))
+                    trail_samples = int(round((cur_trail_ms / 1000.0) * sr))
+                    lead_samples = int(round((next_lead_ms / 1000.0) * sr))
+                    excess = (trail_samples + lead_samples) - target_samples
+                    trim_trail = min(excess, max(0, trail_samples - safety_pad_samples))
+                    rem_excess = excess - trim_trail
+                    if trim_trail > 0 and clip.size > trim_trail + safety_pad_samples:
+                        clip = _apply_edge_cosine_taper(clip[: clip.size - trim_trail], sr, fade_ms=8.0)
+                        processed_clips[i] = clip
+                        cur_trail_ms = max(0.0, cur_trail_ms - (trim_trail * 1000.0 / float(sr)))
+                    if rem_excess > 0:
+                        nxt_clip = processed_clips[i + 1]
+                        trim_lead = min(rem_excess, max(0, lead_samples - safety_pad_samples))
+                        if trim_lead > 0 and nxt_clip.size > trim_lead + safety_pad_samples:
+                            processed_clips[i + 1] = _apply_edge_cosine_taper(nxt_clip[trim_lead:], sr, fade_ms=8.0)
+                            next_lead_ms = max(0.0, next_lead_ms - (trim_lead * 1000.0 / float(sr)))
+                            edge_metrics[i + 1]["leadingSilenceMs"] = int(round(next_lead_ms))
+                    gap_ms = max(0.0, target_pause_ms - (cur_trail_ms + next_lead_ms))
+                else:
+                    gap_ms = max(0.0, target_pause_ms - existing_edge_ms)
             # Compensate for unsubtracted leading silence of the following chunk so boundary
             # pauses never stack trailing + inserted gap + next chunk's leading silence.
-            if i < len(processed_clips) - 1 and raw_gap_ms > 0 and not item.get("leadingSilenceCompensated"):
+            elif i < len(processed_clips) - 1 and raw_gap_ms > 0 and not item.get("leadingSilenceCompensated"):
                 next_lead_ms = float(edge_metrics[i + 1].get("leadingSilenceMs") or 0)
                 already_deducted_lead_ms = float(inputs[i + 1].get("leadingSilenceMs") or 0)
                 uncompensated_lead_ms = max(0.0, next_lead_ms - already_deducted_lead_ms)
@@ -810,6 +1034,11 @@ def probe(params: dict[str, Any]) -> dict[str, Any]:
             raise SidecarError("INVALID_REQUEST", f"cannot read media header: {e}") from e
 
 
+_CLONE_REF_PREP_CACHE_MAX = 64
+_CLONE_REF_PREP_CACHE: OrderedDict[tuple[Any, ...], tuple[str, str]] = OrderedDict()
+_CLONE_REF_PREP_CACHE_LOCK = threading.Lock()
+
+
 def prepare_clone_reference(
     ref_audio_path: str,
     ref_text: str | None = None,
@@ -839,6 +1068,39 @@ def prepare_clone_reference(
     if not os.path.isfile(ref_audio_path):
         return ref_audio_path, ref_text or ""
 
+    abs_in_path = os.path.abspath(ref_audio_path)
+    cache_key: tuple[Any, ...] | None = None
+    try:
+        st_in = os.stat(abs_in_path)
+        cache_key = (
+            abs_in_path,
+            int(st_in.st_mtime_ns),
+            int(st_in.st_size),
+            (ref_text or "").strip(),
+            language or "",
+            round(float(max_duration), 3),
+            bool(skip_transcribe),
+            (engine or "").lower(),
+        )
+        with _CLONE_REF_PREP_CACHE_LOCK:
+            if cache_key in _CLONE_REF_PREP_CACHE:
+                cached_wav_p, cached_txt_v = _CLONE_REF_PREP_CACHE[cache_key]
+                if os.path.isfile(cached_wav_p):
+                    _CLONE_REF_PREP_CACHE.move_to_end(cache_key)
+                    return cached_wav_p, cached_txt_v
+                _CLONE_REF_PREP_CACHE.pop(cache_key, None)
+    except OSError:
+        cache_key = None
+
+    def _store_clone_ref_cache(out_wav: str, out_txt: str) -> tuple[str, str]:
+        if cache_key is not None and (out_txt or skip_transcribe):
+            with _CLONE_REF_PREP_CACHE_LOCK:
+                _CLONE_REF_PREP_CACHE[cache_key] = (out_wav, out_txt)
+                _CLONE_REF_PREP_CACHE.move_to_end(cache_key)
+                while len(_CLONE_REF_PREP_CACHE) > _CLONE_REF_PREP_CACHE_MAX:
+                    _CLONE_REF_PREP_CACHE.popitem(last=False)
+        return out_wav, out_txt
+
     try:
         info = sf.info(ref_audio_path)
         duration = float(info.duration)
@@ -852,7 +1114,7 @@ def prepare_clone_reference(
         if not user_txt and not skip_transcribe:
             from .asr_engine import auto_transcribe_sample
             user_txt = auto_transcribe_sample(ref_audio_path, language=language, models_dir=models_dir)
-        return ref_audio_path, user_txt
+        return _store_clone_ref_cache(ref_audio_path, user_txt)
 
     # Raw audio exceeds max_duration: slice to the engine's empirical sweet spot
     is_chatterbox = (engine or "").lower().startswith("chatterbox")
@@ -860,19 +1122,19 @@ def prepare_clone_reference(
     slice_max_sec = 13.5 if is_chatterbox else 10.0
     slice_default_sec = 10.5 if is_chatterbox else 8.0
 
-    abs_path = os.path.abspath(ref_audio_path)
+    abs_path = abs_in_path
     try:
         stat = os.stat(abs_path)
-        cache_key = hashlib.md5(
+        cache_key_file = hashlib.md5(
             f"{abs_path}_{stat.st_mtime}_{stat.st_size}_{slice_min_sec}_{slice_max_sec}".encode()
         ).hexdigest()[:12]
     except Exception:
-        cache_key = hashlib.md5(f"{abs_path}_{slice_min_sec}_{slice_max_sec}".encode()).hexdigest()[:12]
+        cache_key_file = hashlib.md5(f"{abs_path}_{slice_min_sec}_{slice_max_sec}".encode()).hexdigest()[:12]
 
     cache_dir = os.path.join(tempfile.gettempdir(), "voxlab_ref_cache")
     os.makedirs(cache_dir, exist_ok=True)
-    cached_wav = os.path.join(cache_dir, f"ref_{cache_key}_trimmed.wav")
-    cached_txt_path = os.path.join(cache_dir, f"ref_{cache_key}_trimmed.txt")
+    cached_wav = os.path.join(cache_dir, f"ref_{cache_key_file}_trimmed.wav")
+    cached_txt_path = os.path.join(cache_dir, f"ref_{cache_key_file}_trimmed.txt")
     try:
         cached_exists = os.path.isfile(cached_wav) and os.path.getsize(cached_wav) > 0
     except OSError:
@@ -908,7 +1170,7 @@ def prepare_clone_reference(
         log(f"[prepare_clone_reference] Extracted {best_idx / sr:.2f}s slice to {cached_wav}")
 
     if skip_transcribe:
-        return cached_wav, ""
+        return _store_clone_ref_cache(cached_wav, "")
 
     # Requirement 1: When audio is trimmed, the original ref_text corresponds to the full audio
     # and MUST NOT be used for the trimmed slice. We transcribe the exact slice.
@@ -917,7 +1179,7 @@ def prepare_clone_reference(
             with open(cached_txt_path, "r", encoding="utf-8") as f:
                 cached_text = f.read().strip()
             if cached_text:
-                return cached_wav, cached_text
+                return _store_clone_ref_cache(cached_wav, cached_text)
         except Exception:
             pass
 
@@ -929,7 +1191,7 @@ def prepare_clone_reference(
                 f.write(slice_transcript)
         except Exception:
             pass
-    return cached_wav, slice_transcript
+    return _store_clone_ref_cache(cached_wav, slice_transcript)
 
 
 _MAJOR_PROTECT_PATTERN = (
@@ -1215,6 +1477,7 @@ def shape_internal_punctuation_pauses(
     win_10ms = max(1, int(round(0.010 * sr)))
     planned_edits: list[dict[str, Any]] = []
     last_cut_sample = 0
+    verify_budget = [4]
 
     for i in range(len(source_words) - 1):
         delim = delimiters[i + 1] if (i + 1) < len(delimiters) else ""
@@ -1308,10 +1571,17 @@ def shape_internal_punctuation_pauses(
         if n_bf >= 1:
             bf = b_seg[: n_bf * win_10ms].reshape(n_bf, win_10ms)
             bf_rms = np.sqrt(np.mean(bf * bf, axis=1) + 1e-12)
-            bf_zcr = np.mean(np.abs(np.diff(np.signbit(bf), axis=1)), axis=1)
+            bf_zcr = aq._zcr_24k_equiv(
+                np.mean(np.abs(np.diff(np.signbit(bf), axis=1)), axis=1),
+                sr,
+            )
+            breath_ceil = max(quiet_ceil, min(0.020, 0.14 * ref_rms))
             for f_idx, (rv, zv) in enumerate(zip(bf_rms, bf_zcr)):
+                f_sec = win_lo + f_idx * 0.010
+                in_strict_gap = (s2 - e1 >= 0.12) and (e1 + 0.03 <= f_sec <= s2 - 0.03)
+                eff_ceil = breath_ceil if in_strict_gap else quiet_ceil
                 is_fric = (rv >= 0.006 and zv >= 0.24) or (rv >= 0.001 and zv >= 0.42)
-                if rv < quiet_ceil and not is_fric:
+                if rv < eff_ceil and not is_fric:
                     if cur_q_len == 0:
                         cur_q_start = f_idx
                     cur_q_len += 1
@@ -1321,16 +1591,20 @@ def shape_internal_punctuation_pauses(
                 else:
                     cur_q_len = 0
 
-        # Also include explicit timestamp gap if silence frames exceed win_lo..win_hi
+        # Also include explicit timestamp gap if silence/soft-breath frames exceed win_lo..win_hi
         existing_pause_sec = best_q_len * 0.010
         if s2 > e1:
             gap_slice = mono[int(round(e1 * sr)) : int(round(s2 * sr))]
             if gap_slice.size >= win_10ms:
                 gf = gap_slice[: (gap_slice.size // win_10ms) * win_10ms].reshape(-1, win_10ms)
                 gf_rms = np.sqrt(np.mean(gf * gf, axis=1) + 1e-12)
-                gf_zcr = np.mean(np.abs(np.diff(np.signbit(gf), axis=1)), axis=1)
+                gf_zcr = aq._zcr_24k_equiv(
+                    np.mean(np.abs(np.diff(np.signbit(gf), axis=1)), axis=1),
+                    sr,
+                )
                 gf_fric = ((gf_rms >= 0.006) & (gf_zcr >= 0.24)) | ((gf_rms >= 0.001) & (gf_zcr >= 0.42))
-                gap_quiet_sec = float(np.sum((gf_rms < quiet_ceil) & ~gf_fric)) * 0.010
+                gap_ceil = max(quiet_ceil, min(0.020, 0.14 * ref_rms)) if (s2 - e1 >= 0.12) else quiet_ceil
+                gap_quiet_sec = float(np.sum((gf_rms < gap_ceil) & ~gf_fric)) * 0.010
                 existing_pause_sec = max(existing_pause_sec, gap_quiet_sec)
 
         needed_sec = target_sec - existing_pause_sec
@@ -1377,6 +1651,9 @@ def shape_internal_punctuation_pauses(
             def _verify_lexical_cut(cand_cut_idx: int) -> bool:
                 if whisper_model is None:
                     return True
+                if verify_budget[0] <= 0:
+                    return False
+                verify_budget[0] -= 1
                 ctx_s_sec = max(0.0, min(s1, cand_cut_idx / float(sr) - 0.45) - 0.12)
                 ctx_e_sec = min(total_dur, max(e2, cand_cut_idx / float(sr) + 0.45) + 0.12)
                 ctx_s_i = max(0, int(round(ctx_s_sec * sr)))
@@ -1525,7 +1802,7 @@ def shape_internal_punctuation_pauses(
                 if is_unambiguous_single_dip:
                     cut_idx = _snap_to_zc(cand_centers[0])
                 else:
-                    for raw_c in cand_centers[:4]:
+                    for raw_c in cand_centers[:2]:
                         snapped_c = _snap_to_zc(raw_c)
                         if snapped_c is not None and _verify_lexical_cut(snapped_c):
                             cut_idx = snapped_c
@@ -1554,7 +1831,7 @@ def shape_internal_punctuation_pauses(
                     "existingSec": round(existing_pause_sec, 3),
                 })
                 last_cut_sample = cut_idx
-        elif existing_pause_sec - target_sec >= 0.18 and target_sec >= 0.05 and best_q_len >= 22 and best_q_start >= 0:
+        elif existing_pause_sec - target_sec >= 0.10 and target_sec >= 0.05 and best_q_len >= 16 and best_q_start >= 0:
             # Safe dead-silence compaction when TTS left a huge pause far exceeding user's tight setting
             q_s_idx = b_lo_idx + (best_q_start + 3) * win_10ms
             q_e_idx = b_lo_idx + (best_q_start + best_q_len - 3) * win_10ms
@@ -1677,11 +1954,12 @@ def shape_internal_punctuation_pauses(
     return shaped_audio, updated_words, planned_edits
 
 
-def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
-    """Core sidecar handler (`audio.enforce_punctuation_pauses`) that enforces user-configured
-    `punctuationPauses` (`comma`, `period`, `questionExclamation`, `colonSemicolon`) inside a synthesized
-    chunk file (WAV or MP3) and caches the post-shaped ASR word alignment so immediate Post-QC
-    validation reuses it in ~0ms without running Whisper twice.
+def _enforce_pauses_in_memory(
+    params: dict[str, Any],
+    ctx: RequestContext,
+) -> tuple[dict[str, Any], np.ndarray, int, list[dict[str, Any]], str | None]:
+    """Shared in-memory implementation of punctuation pause shaping.
+    Returns `(shape_result_dict, final_mono, sample_rate, final_asr_words, final_asr_model_id)`.
     """
     import re
     from . import audio_quality as aq
@@ -1705,15 +1983,21 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
     _, edge_initial = attenuate_leading_breath_and_measure_edges(mono, sr)
 
     if not text or not isinstance(pauses, dict) or sr <= 0 or mono.size == 0:
-        return {
-            "shaped": False,
-            "audioPath": audio_path,
-            "durationSec": orig_dur,
-            "sampleRate": sr,
-            "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
-            "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
-            "editsCount": 0,
-        }
+        return (
+            {
+                "shaped": False,
+                "audioPath": audio_path,
+                "durationSec": orig_dur,
+                "sampleRate": sr,
+                "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
+                "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
+                "editsCount": 0,
+            },
+            mono,
+            sr,
+            [],
+            None,
+        )
 
     source_words, delimiters = aq.tokenize_text_with_delimiters(text)
     major_already_split = bool(params.get("majorAlreadySplit"))
@@ -1724,15 +2008,21 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
         has_target_punct = any(re.search(r"[,.;:!?…，、。；：！？]", d) for d in internal_delims)
 
     if len(source_words) < 2 or not has_target_punct:
-        return {
-            "shaped": False,
-            "audioPath": audio_path,
-            "durationSec": orig_dur,
-            "sampleRate": sr,
-            "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
-            "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
-            "editsCount": 0,
-        }
+        return (
+            {
+                "shaped": False,
+                "audioPath": audio_path,
+                "durationSec": orig_dur,
+                "sampleRate": sr,
+                "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
+                "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
+                "editsCount": 0,
+            },
+            mono,
+            sr,
+            [],
+            None,
+        )
 
     language = params.get("language")
     eff_language = aq.resolve_script_language(text, language)
@@ -1740,6 +2030,7 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
     speed = float(params.get("speed") or 1.0)
     models_dir = params.get("modelsDir")
     model_id = params.get("modelId") or params.get("asrModelId") or "large-v3-turbo"
+    pron_mapping = params.get("pronunciationMapping") if isinstance(params.get("pronunciationMapping"), list) else None
     active_model_id = str(model_id)
 
     mgr_model_id: str | None = None
@@ -1755,29 +2046,39 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
         if not target_model_dir:
             target_model_dir = find_whisper_model_dir(models_dir, model_id)
         if not target_model_dir:
-            return {
-                "shaped": False,
-                "reason": "asr_unavailable",
-                "audioPath": audio_path,
-                "durationSec": orig_dur,
-                "sampleRate": sr,
-                "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
-                "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
-                "editsCount": 0,
-            }
+            return (
+                {
+                    "shaped": False,
+                    "reason": "asr_unavailable",
+                    "audioPath": audio_path,
+                    "durationSec": orig_dur,
+                    "sampleRate": sr,
+                    "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
+                    "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
+                    "editsCount": 0,
+                },
+                mono,
+                sr,
+                [],
+                None,
+            )
         active_model_id = canonical_id or active_model_id
         ctx.check_cancelled()
         try:
             mgr = AsrLifecycleManager.get_instance()
             whisper_model = mgr.get_or_load(model_dir_or_id=target_model_dir, models_dir=models_dir)
             mgr_model_id = getattr(mgr, "current_model_id", None)
-            qc_hotwords = aq.extract_qc_vocabulary_hotwords(text, language=eff_language)
+            qc_hotwords = aq.extract_qc_vocabulary_hotwords(
+                text, language=eff_language, pronunciation_mapping=pron_mapping
+            )
             kw_extra: dict[str, Any] = {"temperature": 0.0}
             if qc_hotwords:
                 kw_extra["hotwords"] = qc_hotwords
+            asr_arr = aq._prepare_whisper_16k_audio(mono, sr, whisper_model)
+            asr_src: Any = asr_arr if asr_arr is not None else audio_path
             try:
                 segs, _ = whisper_model.transcribe(
-                    audio_path,
+                    asr_src,
                     language=lang_code,
                     beam_size=5,
                     word_timestamps=True,
@@ -1789,7 +2090,7 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
                 segs = list(segs)
             except TypeError:
                 segs, _ = whisper_model.transcribe(
-                    audio_path,
+                    asr_src,
                     language=lang_code,
                     beam_size=5,
                     word_timestamps=True,
@@ -1804,8 +2105,10 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
                         device="cpu",
                         compute_type="int8",
                     )
+                    asr_arr = aq._prepare_whisper_16k_audio(mono, sr, whisper_model)
+                    asr_src = asr_arr if asr_arr is not None else audio_path
                     segs, _ = whisper_model.transcribe(
-                        audio_path,
+                        asr_src,
                         language=lang_code,
                         beam_size=5,
                         word_timestamps=True,
@@ -1853,27 +2156,39 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
                 )
         except Exception as e:
             log(f"[enforce_punctuation_pauses] ASR alignment skipped: {e}")
-            return {
+            return (
+                {
+                    "shaped": False,
+                    "reason": str(e),
+                    "audioPath": audio_path,
+                    "durationSec": orig_dur,
+                    "sampleRate": sr,
+                    "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
+                    "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
+                    "editsCount": 0,
+                },
+                mono,
+                sr,
+                [],
+                None,
+            )
+
+    if not detected_words:
+        return (
+            {
                 "shaped": False,
-                "reason": str(e),
                 "audioPath": audio_path,
                 "durationSec": orig_dur,
                 "sampleRate": sr,
                 "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
                 "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
                 "editsCount": 0,
-            }
-
-    if not detected_words:
-        return {
-            "shaped": False,
-            "audioPath": audio_path,
-            "durationSec": orig_dur,
-            "sampleRate": sr,
-            "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
-            "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
-            "editsCount": 0,
-        }
+            },
+            mono,
+            sr,
+            [],
+            None,
+        )
 
     shaped_audio, updated_words, edits = shape_internal_punctuation_pauses(
         mono,
@@ -1890,10 +2205,12 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
     if edits:
         out_fmt = "mp3" if audio_path.lower().endswith(".mp3") else "wav"
         write_audio_atomic(audio_path, shaped_audio, sr=sr, fmt=out_fmt)
-        final_dur = round(shaped_audio.size / float(sr), 3)
-        _, edge_final = attenuate_leading_breath_and_measure_edges(shaped_audio, sr)
-        updated_words = aq.reanchor_asr_word_timestamps(updated_words, shaped_audio, sr, text=text)
+        final_mono = np.ascontiguousarray(shaped_audio, dtype=np.float32)
+        final_dur = round(final_mono.size / float(sr), 3)
+        _, edge_final = attenuate_leading_breath_and_measure_edges(final_mono, sr)
+        updated_words = aq.reanchor_asr_word_timestamps(updated_words, final_mono, sr, text=text)
     else:
+        final_mono = mono
         final_dur = orig_dur
         edge_final = edge_initial
 
@@ -1904,15 +2221,74 @@ def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestCont
     if mgr_model_id and mgr_model_id not in {active_model_id, str(model_id)}:
         aq.cache_primary_asr_words(audio_path, mgr_model_id, lang_code, updated_words)
 
+    resolved_model_id = mgr_model_id or active_model_id
+    return (
+        {
+            "shaped": bool(edits),
+            "audioPath": audio_path,
+            "durationSec": final_dur,
+            "sampleRate": sr,
+            "leadingSilenceMs": edge_final.get("leadingSilenceMs", 0),
+            "trailingSilenceMs": edge_final.get("trailingSilenceMs", 0),
+            "editsCount": len(edits),
+            "edits": edits,
+        },
+        final_mono,
+        sr,
+        updated_words,
+        resolved_model_id,
+    )
+
+
+def enforce_punctuation_pauses(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+    """Core sidecar handler (`audio.enforce_punctuation_pauses`) that enforces user-configured
+    `punctuationPauses` (`comma`, `period`, `questionExclamation`, `colonSemicolon`) inside a synthesized
+    chunk file (WAV or MP3) and caches the post-shaped ASR word alignment so immediate Post-QC
+    validation reuses it in ~0ms without running Whisper twice.
+    """
+    res, _mono, _sr, _words, _mid = _enforce_pauses_in_memory(params, ctx)
+    return res
+
+
+def shape_and_validate_audio(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+    """Fused sidecar handler (`audio.shape_and_validate`) that performs punctuation pause shaping
+    followed immediately by Post-QC validation in a single IPC round-trip and single waveform read,
+    reusing the already-decoded audio and Whisper primary alignment in RAM.
+    """
+    from . import audio_quality as aq
+
+    ctx.progress(10.0, "shaping_and_validating_audio")
+    shape_res, final_mono, sr, aligned_words, aligned_model_id = _enforce_pauses_in_memory(params, ctx)
+    ctx.check_cancelled()
+    ctx.progress(55.0, "validating_audio")
+
+    audio_path = str(shape_res.get("audioPath") or params.get("audioPath") or "")
+    text = str(params.get("text") or "")
+    language = params.get("language")
+    models_dir = params.get("modelsDir")
+    model_id = params.get("modelId") or params.get("asrModelId")
+    speed = float(params.get("speed") or 1.0)
+    pron_rules = params.get("pronunciationRules") if isinstance(params.get("pronunciationRules"), list) else None
+    pron_mapping = params.get("pronunciationMapping") if isinstance(params.get("pronunciationMapping"), list) else None
+
+    qc_res = aq.validate_audio_quality(
+        audio_path=audio_path,
+        text=text,
+        language=language,
+        models_dir=models_dir,
+        model_id=model_id,
+        speed=speed,
+        pronunciation_mapping=pron_mapping,
+        pronunciation_rules=pron_rules,
+        _preloaded_mono=final_mono,
+        _preloaded_sr=sr,
+        _precomputed_asr_words=aligned_words if aligned_words else None,
+        _precomputed_asr_model_id=aligned_model_id,
+    )
+    ctx.progress(100.0, "validated")
     return {
-        "shaped": bool(edits),
-        "audioPath": audio_path,
-        "durationSec": final_dur,
-        "sampleRate": sr,
-        "leadingSilenceMs": edge_final.get("leadingSilenceMs", 0),
-        "trailingSilenceMs": edge_final.get("trailingSilenceMs", 0),
-        "editsCount": len(edits),
-        "edits": edits,
+        **shape_res,
+        "quality": qc_res,
     }
 
 

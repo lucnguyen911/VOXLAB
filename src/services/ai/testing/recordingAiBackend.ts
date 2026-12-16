@@ -87,6 +87,18 @@ export class RecordingAiBackend implements AiBackend {
         const d = this.opts.durationFor ? this.opts.durationFor(text) : Math.max(0.5, text.length * 0.08);
         return { outputPath: params.outputPath, durationSec: d, sampleRate: 24000, engine: params.engine };
       }
+      case "tts.synthesize_batch": {
+        const items = Array.isArray(params.items)
+          ? (params.items as Array<Record<string, unknown>>)
+          : [];
+        return {
+          results: items.map((it) => {
+            const text = String(it.text ?? "");
+            const d = this.opts.durationFor ? this.opts.durationFor(text) : Math.max(0.5, text.length * 0.08);
+            return { outputPath: it.outputPath, durationSec: d, sampleRate: 24000, engine: params.engine };
+          }),
+        };
+      }
       case "asr.transcribe":
         return {
           language: this.opts.asrLanguage ?? "en",
@@ -136,6 +148,26 @@ export class RecordingAiBackend implements AiBackend {
           trailingSilenceMs: 0,
           editsCount: 0,
         };
+      case "audio.shape_and_validate": {
+        const quality = this.opts.validateQualityFor
+          ? this.opts.validateQualityFor(params)
+          : {
+              status: "pass",
+              summary: "Đạt chuẩn",
+              issues: [],
+              metrics: { wpm: 145 },
+            };
+        return {
+          shaped: false,
+          audioPath: params.audioPath,
+          durationSec: 1.0,
+          sampleRate: 24000,
+          leadingSilenceMs: 0,
+          trailingSilenceMs: 0,
+          editsCount: 0,
+          quality,
+        };
+      }
       default:
         return {};
     }

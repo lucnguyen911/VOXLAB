@@ -283,7 +283,9 @@ class TtsService:
         ctx.progress(100, "model_loaded")
         return {"engine": engine, "device": device, "loadSec": load_sec, **info}
 
-    def synthesize(self, _m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+    def _resolve_synthesis_context(self, params: dict[str, Any]) -> tuple[
+        TtsEngineAdapter, Capabilities, str | None, float | None, dict[str, Any], str | None, str | None
+    ]:
         a = self._active
         if a is None or not a.loaded:
             raise SidecarError("MODEL_NOT_LOADED", "call tts.load first")
@@ -292,11 +294,6 @@ class TtsService:
             # Never silently use a different engine than the caller asked for.
             raise SidecarError("MODEL_NOT_LOADED", f"loaded engine is '{a.capabilities.engine}', not '{engine}'")
         caps = a.capabilities
-        text = require(params, "text", str)
-        output_path = require(params, "outputPath", str)
-        if not os.path.isdir(os.path.dirname(os.path.abspath(output_path))):
-            raise SidecarError("INPUT_NOT_FOUND", "output directory does not exist")
-
         language = params.get("language") or None
         if language and "*" not in caps.supported_languages and language not in caps.supported_languages:
             raise SidecarError("INVALID_REQUEST", f"{caps.display_name} does not support language '{language}'")
@@ -366,127 +363,55 @@ class TtsService:
         elif caps.reference_audio_required:
             raise SidecarError("INVALID_REQUEST", f"{caps.display_name} requires a reference audio (refAudioPath)")
 
-        # Internal context-aware spoken text normalization for TTS engine:
-        # Applies the 5-tier pronunciation hierarchy (Project -> Global -> Verified Dict ->
-        # Contextual Auto-Detection -> Preserve) and product/policy version numbers
-        # while strictly preserving user script, UI text, and subtitles.
-        raw_rules = params.get("pronunciationRules")
-        custom_rules = raw_rules if isinstance(raw_rules, list) else None
-        prep = prepare_spoken_text_for_tts(
-            text, language=language, engine=caps.engine, custom_rules=custom_rules
-        )
-        spoken_text = prep["spokenText"]
+        return a, caps, language, speed, extra, ref_audio, ref_text
 
+    def _postprocess_and_write_wav(
+        self,
+        *,
+        audio: Any,
+        sr: int,
+        caps: Capabilities,
+        target_sr: int,
+        speed: float | None,
+        max_allowed_pause: float | None,
+        output_path: str,
+        text: str,
+        spoken_text: str,
+        pronunciation_mapping: Any,
+        device: Any,
+        inference_sec: float,
+        major_split_applied: bool,
+        already_processed_edges: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         from ..audio_ops import (
-            _max_allowed_pause_from_config,
             _resample,
             apply_clarity_time_stretch,
             attenuate_leading_breath_and_measure_edges,
+            clean_isolated_squeak_artifacts,
             detect_and_filter_leading_artifact,
             normalize_internal_breath_seams,
-            split_tts_chunk_by_major_punctuation,
-            stitch_tts_segments_with_pauses,
         )
+        import soundfile as sf
 
-        punctuation_pauses = params.get("punctuationPauses") if isinstance(params.get("punctuationPauses"), dict) else None
-        max_allowed_pause = _max_allowed_pause_from_config(punctuation_pauses)
-        major_units = split_tts_chunk_by_major_punctuation(text) if punctuation_pauses is not None else [(text, "")]
-        target_sr = int(params.get("sampleRate") or 0)
-
-        ctx.check_cancelled()
-        ctx.progress(5, "synthesizing")
-        started = time.perf_counter()
-        major_split_applied = False
-
-        if len(major_units) >= 2 and punctuation_pauses is not None:
-            seg_clips: list[Any] = []
-            seg_kinds: list[str] = []
-            sr = 0
-            leading_artifact_info: dict[str, Any] = {"action": "none"}
-            total_compacted = 0.0
-            total_attenuated = 0
-            for seg_idx, (seg_src, b_kind) in enumerate(major_units):
-                ctx.check_cancelled()
-                ctx.progress(5 + int(75 * seg_idx / len(major_units)), "synthesizing")
-                seg_prep = prepare_spoken_text_for_tts(
-                    seg_src, language=language, engine=caps.engine, custom_rules=custom_rules
-                )
-                seg_req = SynthesisRequest(
-                    text=seg_prep["spokenText"],
-                    language=language,
-                    ref_audio_path=ref_audio,
-                    ref_text=ref_text,
-                    speed=float(speed) if speed is not None else None,
-                    extra=extra,
-                )
-                seg_audio, seg_sr = a.synthesize(seg_req)
-                if ctx.cancelled:
-                    raise Cancelled()
-                if seg_audio is None or seg_audio.size == 0:
-                    raise SidecarError("INFERENCE_FAILED", f"{caps.display_name} returned empty audio")
-                if seg_audio.ndim > 1:
-                    seg_audio = seg_audio.mean(axis=1)
-                eff_sr = target_sr if target_sr > 0 else (sr if sr > 0 else int(seg_sr))
-                if int(seg_sr) != eff_sr:
-                    seg_audio = _resample(seg_audio, int(seg_sr), eff_sr)
-                sr = eff_sr
-                if speed is not None and abs(float(speed) - 1.0) > 1e-3 and caps.engine in ("chatterbox", "qwen"):
-                    clamped_speed = max(0.5, min(2.0, float(speed)))
-                    seg_audio = apply_clarity_time_stretch(seg_audio, sr, rate=clamped_speed)
-                seg_audio, seg_lead_info = detect_and_filter_leading_artifact(seg_audio, sr)
-                if seg_idx == 0:
-                    leading_artifact_info = seg_lead_info
-                seg_audio, seg_seam = normalize_internal_breath_seams(
-                    seg_audio, sr, max_allowed_pause_sec=max_allowed_pause
-                )
-                total_compacted += float(seg_seam.get("compactedMs", 0.0))
-                total_attenuated += int(seg_seam.get("attenuatedBreaths", 0))
-                seg_clips.append(seg_audio)
-                seg_kinds.append(b_kind)
-
-            inference_sec = time.perf_counter() - started
-            audio = stitch_tts_segments_with_pauses(seg_clips, sr, seg_kinds, punctuation_pauses)
-            breath_seam_info = {
-                "compactedMs": round(total_compacted, 1),
-                "attenuatedBreaths": total_attenuated,
-            }
-            audio, edge_silence_info = attenuate_leading_breath_and_measure_edges(audio, sr)
-            major_split_applied = True
+        if already_processed_edges is not None:
+            leading_artifact_info, breath_seam_info, edge_silence_info = already_processed_edges
         else:
-            req = SynthesisRequest(
-                text=spoken_text,
-                language=language,
-                ref_audio_path=ref_audio,
-                ref_text=ref_text,
-                speed=float(speed) if speed is not None else None,
-                extra=extra,
-            )
-            audio, sr = a.synthesize(req)  # single engine call; hard cancel = host kills the process
-            inference_sec = time.perf_counter() - started
-            if ctx.cancelled:
-                raise Cancelled()
             if audio is None or audio.size == 0:
                 raise SidecarError("INFERENCE_FAILED", f"{caps.display_name} returned empty audio")
             if target_sr > 0 and target_sr != sr:
                 audio = _resample(audio, sr, target_sr)
                 sr = target_sr
-
-            # Master WAV Canonical Invariant: strictly MONO (1 channel)
             if audio.ndim > 1:
                 audio = audio.mean(axis=1)
-
             if speed is not None and abs(float(speed) - 1.0) > 1e-3 and caps.engine in ("chatterbox", "qwen"):
                 clamped_speed = max(0.5, min(2.0, float(speed)))
                 audio = apply_clarity_time_stretch(audio, sr, rate=clamped_speed)
-
             audio, leading_artifact_info = detect_and_filter_leading_artifact(audio, sr)
+            audio, _squeak_info = clean_isolated_squeak_artifacts(audio, sr)
             audio, breath_seam_info = normalize_internal_breath_seams(
                 audio, sr, max_allowed_pause_sec=max_allowed_pause
             )
             audio, edge_silence_info = attenuate_leading_breath_and_measure_edges(audio, sr)
-
-        ctx.progress(90, "writing_audio")
-        import soundfile as sf
 
         tmp_path = output_path + ".tmp.wav"
         try:
@@ -505,10 +430,10 @@ class TtsService:
             "inferenceSec": round(inference_sec, 3),
             "rtf": round(inference_sec / duration, 4) if duration > 0 else None,
             "peakAmplitude": round(peak, 4),
-            "device": getattr(a, "device", None),
+            "device": device,
             "sourceText": text,
             "spokenText": spoken_text,
-            "pronunciationMapping": prep["pronunciationMapping"],
+            "pronunciationMapping": pronunciation_mapping,
             "leadingSilenceMs": edge_silence_info.get("leadingSilenceMs", 0),
             "trailingSilenceMs": edge_silence_info.get("trailingSilenceMs", 0),
             "majorPunctuationSplit": major_split_applied,
@@ -518,6 +443,247 @@ class TtsService:
         if breath_seam_info.get("compactedMs", 0) > 0 or breath_seam_info.get("attenuatedBreaths", 0) > 0:
             result_payload["breathSeamNormalization"] = breath_seam_info
         return result_payload
+
+    def synthesize(self, _m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+        text = require(params, "text", str)
+        output_path = require(params, "outputPath", str)
+        if not os.path.isdir(os.path.dirname(os.path.abspath(output_path))):
+            raise SidecarError("INPUT_NOT_FOUND", "output directory does not exist")
+        a, caps, language, speed, extra, ref_audio, ref_text = self._resolve_synthesis_context(params)
+
+        raw_rules = params.get("pronunciationRules")
+        custom_rules = raw_rules if isinstance(raw_rules, list) else None
+        prep = prepare_spoken_text_for_tts(
+            text, language=language, engine=caps.engine, custom_rules=custom_rules
+        )
+        spoken_text = prep["spokenText"]
+
+        from ..audio_ops import (
+            _max_allowed_pause_from_config,
+            _resample,
+            apply_clarity_time_stretch,
+            attenuate_leading_breath_and_measure_edges,
+            clean_isolated_squeak_artifacts,
+            detect_and_filter_leading_artifact,
+            normalize_internal_breath_seams,
+            split_tts_chunk_by_major_punctuation,
+            stitch_tts_segments_with_pauses,
+        )
+
+        punctuation_pauses = params.get("punctuationPauses") if isinstance(params.get("punctuationPauses"), dict) else None
+        max_allowed_pause = _max_allowed_pause_from_config(punctuation_pauses)
+        safe_single_pass_chars = 280 if caps.engine == "kokoro" else 360
+        force_major_split = bool(params.get("forceMajorSplit"))
+        needs_safety_major_split = (
+            punctuation_pauses is not None
+            and (force_major_split or len(text.strip()) > safe_single_pass_chars)
+        )
+        major_units = split_tts_chunk_by_major_punctuation(text) if needs_safety_major_split else [(text, "")]
+        target_sr = int(params.get("sampleRate") or 0)
+
+        ctx.check_cancelled()
+        ctx.progress(5, "synthesizing")
+        started = time.perf_counter()
+
+        if len(major_units) >= 2 and punctuation_pauses is not None:
+            seg_clips: list[Any] = []
+            seg_kinds: list[str] = []
+            sr = 0
+            leading_artifact_info: dict[str, Any] = {"action": "none"}
+            total_compacted = 0.0
+            total_attenuated = 0
+            seg_reqs: list[SynthesisRequest] = []
+            for seg_src, b_kind in major_units:
+                seg_prep = prepare_spoken_text_for_tts(
+                    seg_src, language=language, engine=caps.engine, custom_rules=custom_rules
+                )
+                seg_reqs.append(
+                    SynthesisRequest(
+                        text=seg_prep["spokenText"],
+                        language=language,
+                        ref_audio_path=ref_audio,
+                        ref_text=ref_text,
+                        speed=float(speed) if speed is not None else None,
+                        extra=extra,
+                    )
+                )
+                seg_kinds.append(b_kind)
+
+            ctx.check_cancelled()
+            ctx.progress(10, "synthesizing")
+            raw_segments = a.synthesize_batch(seg_reqs)
+            if ctx.cancelled:
+                raise Cancelled()
+
+            inference_sec = time.perf_counter() - started
+            for seg_idx, (seg_audio, seg_sr) in enumerate(raw_segments):
+                ctx.check_cancelled()
+                ctx.progress(50 + int(35 * (seg_idx + 1) / len(raw_segments)), "synthesizing")
+                if seg_audio is None or seg_audio.size == 0:
+                    raise SidecarError("INFERENCE_FAILED", f"{caps.display_name} returned empty audio")
+                if seg_audio.ndim > 1:
+                    seg_audio = seg_audio.mean(axis=1)
+                eff_sr = target_sr if target_sr > 0 else (sr if sr > 0 else int(seg_sr))
+                if int(seg_sr) != eff_sr:
+                    seg_audio = _resample(seg_audio, int(seg_sr), eff_sr)
+                sr = eff_sr
+                if speed is not None and abs(float(speed) - 1.0) > 1e-3 and caps.engine in ("chatterbox", "qwen"):
+                    clamped_speed = max(0.5, min(2.0, float(speed)))
+                    seg_audio = apply_clarity_time_stretch(seg_audio, sr, rate=clamped_speed)
+                seg_audio, seg_lead_info = detect_and_filter_leading_artifact(seg_audio, sr)
+                if seg_idx == 0:
+                    leading_artifact_info = seg_lead_info
+                seg_audio, _seg_squeak = clean_isolated_squeak_artifacts(seg_audio, sr)
+                seg_audio, seg_seam = normalize_internal_breath_seams(
+                    seg_audio, sr, max_allowed_pause_sec=max_allowed_pause
+                )
+                total_compacted += float(seg_seam.get("compactedMs", 0.0))
+                total_attenuated += int(seg_seam.get("attenuatedBreaths", 0))
+                seg_clips.append(seg_audio)
+
+            audio = stitch_tts_segments_with_pauses(seg_clips, sr, seg_kinds, punctuation_pauses)
+            breath_seam_info = {
+                "compactedMs": round(total_compacted, 1),
+                "attenuatedBreaths": total_attenuated,
+            }
+            audio, edge_silence_info = attenuate_leading_breath_and_measure_edges(audio, sr)
+            ctx.progress(90, "writing_audio")
+            return self._postprocess_and_write_wav(
+                audio=audio,
+                sr=sr,
+                caps=caps,
+                target_sr=target_sr,
+                speed=speed,
+                max_allowed_pause=max_allowed_pause,
+                output_path=output_path,
+                text=text,
+                spoken_text=spoken_text,
+                pronunciation_mapping=prep["pronunciationMapping"],
+                device=getattr(a, "device", None),
+                inference_sec=inference_sec,
+                major_split_applied=True,
+                already_processed_edges=(leading_artifact_info, breath_seam_info, edge_silence_info),
+            )
+
+        req = SynthesisRequest(
+            text=spoken_text,
+            language=language,
+            ref_audio_path=ref_audio,
+            ref_text=ref_text,
+            speed=float(speed) if speed is not None else None,
+            extra=extra,
+        )
+        audio, sr = a.synthesize(req)  # single engine call; hard cancel = host kills the process
+        inference_sec = time.perf_counter() - started
+        if ctx.cancelled:
+            raise Cancelled()
+        ctx.progress(90, "writing_audio")
+        return self._postprocess_and_write_wav(
+            audio=audio,
+            sr=sr,
+            caps=caps,
+            target_sr=target_sr,
+            speed=speed,
+            max_allowed_pause=max_allowed_pause,
+            output_path=output_path,
+            text=text,
+            spoken_text=spoken_text,
+            pronunciation_mapping=prep["pronunciationMapping"],
+            device=getattr(a, "device", None),
+            inference_sec=inference_sec,
+            major_split_applied=False,
+        )
+
+    def synthesize_batch(self, _m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+        """Synthesizes multiple independent chunks sharing voice/engine in one native GPU batch."""
+        items = params.get("items")
+        if not isinstance(items, list) or not items:
+            raise SidecarError("INVALID_REQUEST", "param 'items' must be a non-empty list")
+
+        a, caps, language, speed, extra, ref_audio, ref_text = self._resolve_synthesis_context(params)
+        punctuation_pauses = params.get("punctuationPauses") if isinstance(params.get("punctuationPauses"), dict) else None
+        from ..audio_ops import _max_allowed_pause_from_config
+
+        max_allowed_pause = _max_allowed_pause_from_config(punctuation_pauses)
+        safe_single_pass_chars = 280 if caps.engine == "kokoro" else 360
+        target_sr = int(params.get("sampleRate") or 0)
+        shared_rules = params.get("pronunciationRules") if isinstance(params.get("pronunciationRules"), list) else None
+
+        results: list[dict[str, Any] | None] = [None] * len(items)
+        batch_indices: list[int] = []
+        batch_reqs: list[SynthesisRequest] = []
+        batch_meta: list[tuple[str, str, dict[str, Any], float | None, str]] = []
+        fallback_indices: list[int] = []
+
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise SidecarError("INVALID_REQUEST", f"items[{idx}] must be an object")
+            it_text = require(item, "text", str)
+            it_out = require(item, "outputPath", str)
+            if not os.path.isdir(os.path.dirname(os.path.abspath(it_out))):
+                raise SidecarError("INPUT_NOT_FOUND", f"output directory does not exist for items[{idx}]")
+            it_speed = item.get("speed") if item.get("speed") is not None else speed
+            it_rules = item.get("pronunciationRules") if isinstance(item.get("pronunciationRules"), list) else shared_rules
+            needs_safety_split = (
+                punctuation_pauses is not None
+                and (bool(item.get("forceMajorSplit")) or len(it_text.strip()) > safe_single_pass_chars)
+            )
+            if needs_safety_split:
+                fallback_indices.append(idx)
+                continue
+            prep = prepare_spoken_text_for_tts(
+                it_text, language=language, engine=caps.engine, custom_rules=it_rules
+            )
+            batch_indices.append(idx)
+            batch_reqs.append(
+                SynthesisRequest(
+                    text=prep["spokenText"],
+                    language=language,
+                    ref_audio_path=ref_audio,
+                    ref_text=ref_text,
+                    speed=float(it_speed) if it_speed is not None else None,
+                    extra=extra,
+                )
+            )
+            batch_meta.append((it_text, prep["spokenText"], prep, it_speed, it_out))
+
+        if batch_reqs:
+            ctx.check_cancelled()
+            ctx.progress(10, "synthesizing_batch")
+            started = time.perf_counter()
+            raw_segments = a.synthesize_batch(batch_reqs)
+            if ctx.cancelled:
+                raise Cancelled()
+            total_inf = time.perf_counter() - started
+            per_item_inf = total_inf / float(len(raw_segments))
+            for k, ((audio, sr), meta) in enumerate(zip(raw_segments, batch_meta)):
+                ctx.check_cancelled()
+                it_text, spoken_text, prep, it_speed, it_out = meta
+                ctx.progress(50 + int(45 * (k + 1) / len(raw_segments)), "postprocessing_batch")
+                results[batch_indices[k]] = self._postprocess_and_write_wav(
+                    audio=audio,
+                    sr=sr,
+                    caps=caps,
+                    target_sr=target_sr,
+                    speed=it_speed,
+                    max_allowed_pause=max_allowed_pause,
+                    output_path=it_out,
+                    text=it_text,
+                    spoken_text=spoken_text,
+                    pronunciation_mapping=prep["pronunciationMapping"],
+                    device=getattr(a, "device", None),
+                    inference_sec=per_item_inf,
+                    major_split_applied=False,
+                )
+
+        for idx in fallback_indices:
+            ctx.check_cancelled()
+            item = items[idx]
+            sub_params = {**params, **item}
+            results[idx] = self.synthesize(_m, sub_params, ctx)
+
+        ctx.progress(100, "ready")
+        return {"results": results}
 
     def unload(self, _m: str, _p: dict[str, Any], _ctx: RequestContext) -> dict[str, Any]:
         self.unload_quiet()
