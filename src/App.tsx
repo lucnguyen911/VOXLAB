@@ -38,9 +38,14 @@ import {
   BOOTSTRAP_JOB_ID,
   getAiBootstrapStatus,
   bootstrapAiRuntimes,
+  loadAiRuntimeSettings,
+  MMS_CTC_MODEL_ID,
+  scanAiModels,
   onModelInstallProgress,
   type ModelInstallProgressEvent,
+  type ModelStatus,
 } from "./services/ai/aiRuntimeSettings";
+import { CtcModelPromptModal } from "./components/modals/CtcModelPromptModal";
 import { resolveLocalEngine } from "./services/ai/ttsEngines";
 import { saveTtsWorkingText } from "./services/tts/workspaceSessionStorage";
 import { AppUpdateModal } from "./components/modals/AppUpdateModal";
@@ -264,18 +269,46 @@ function AppContent({ initialToast = null }: { initialToast?: string | null }) {
   const [invalidChunksForExport, setInvalidChunksForExport] = useState<ChunkItem[]>([]);
   const [appUpdateInfo, setAppUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [appUpdateModalOpen, setAppUpdateModalOpen] = useState(false);
+  const [ctcPromptModel, setCtcPromptModel] = useState<ModelStatus | null>(null);
+  const [ctcPromptModelsDir, setCtcPromptModelsDir] = useState<string>("");
+  const [ctcPromptOpen, setCtcPromptOpen] = useState(false);
 
   // Automatic silent update check on startup + manual modal trigger listener
   useEffect(() => {
     let cancelled = false;
+    const maybePromptCtcModel = async () => {
+      if (typeof window === "undefined" || !(window as any).__TAURI_INTERNALS__) return;
+      try {
+        const rt = await loadAiRuntimeSettings();
+        if (cancelled) return;
+        const models = await scanAiModels(rt.modelsDir || undefined);
+        if (cancelled) return;
+        const ctc = models.find((m) => m.id === MMS_CTC_MODEL_ID);
+        if (ctc && !ctc.installed) {
+          setCtcPromptModelsDir(rt.modelsDir || "");
+          setCtcPromptModel(ctc);
+          setCtcPromptOpen(true);
+        }
+      } catch {
+        // ignore scan failure on startup
+      }
+    };
+
     checkAppUpdate()
       .then((res) => {
-        if (!cancelled && res.updateAvailable) {
+        if (cancelled) return;
+        if (res.updateAvailable) {
           setAppUpdateInfo(res);
           setAppUpdateModalOpen(true);
+        } else {
+          void maybePromptCtcModel();
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          void maybePromptCtcModel();
+        }
+      });
 
     const handleOpenUpdate = (e: Event) => {
       const custom = e as CustomEvent<UpdateCheckResult>;
@@ -810,6 +843,18 @@ function AppContent({ initialToast = null }: { initialToast?: string | null }) {
           if (!appUpdateInfo?.isForced) {
             setAppUpdateModalOpen(false);
           }
+        }}
+      />
+
+      {/* Upgrade prompt to download MMS-300M CTC model for existing installs */}
+      <CtcModelPromptModal
+        isOpen={ctcPromptOpen && !appUpdateModalOpen}
+        model={ctcPromptModel}
+        modelsDir={ctcPromptModelsDir}
+        onClose={() => setCtcPromptOpen(false)}
+        onInstalled={() => {
+          setAppToast("Đã cài đặt mô hình MMS-300M CTC thành công");
+          setTimeout(() => setAppToast(null), 4000);
         }}
       />
 

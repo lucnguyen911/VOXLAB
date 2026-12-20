@@ -142,6 +142,14 @@ pub fn allow_patterns_for_model(model_id: &str) -> Option<Vec<&'static str>> {
             "tokenizer.json",
             "vocabulary.*",
         ]),
+        "mms-300m-1130-forced-aligner" => Some(vec![
+            "config.json",
+            "model.safetensors",
+            "preprocessor_config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+            "vocab.json",
+        ]),
         "chatterbox-turbo" => Some(vec![
             "ve.safetensors",
             "t3_turbo_v1.safetensors",
@@ -203,6 +211,20 @@ pub fn build_uv_install_steps(engine: &str, has_nvidia_gpu: bool) -> Result<Vec<
                 packages: pkgs,
             }])
         }
+        "ctc" => Ok(vec![
+            UvInstallStep {
+                label: torch_label.to_string(),
+                index_url: Some(torch_index),
+                no_deps: false,
+                packages: torch_packages,
+            },
+            UvInstallStep {
+                label: "Đang cấu hình thành phần hậu kiểm & căn phụ đề CTC...".to_string(),
+                index_url: None,
+                no_deps: false,
+                packages: json_str_vec(&spec_doc, "ctc_deps"),
+            },
+        ]),
         "omnivoice" => {
             let leaf = spec_doc
                 .get("omnivoice_leaf")

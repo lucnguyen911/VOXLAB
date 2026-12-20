@@ -192,6 +192,7 @@ fn generate_obfuscated_constants() {
   "faster-whisper-large-v3": "Systran/faster-whisper-large-v3",
   "faster-whisper-medium": "Systran/faster-whisper-medium",
   "faster-whisper-small": "Systran/faster-whisper-small",
+  "mms-300m-1130-forced-aligner": "MahmoudAshraf/mms-300m-1130-forced-aligner",
   "omnivoice": "k2-fsa/OmniVoice",
   "chatterbox-turbo": "ResembleAI/chatterbox-turbo",
   "qwen3-tts-1.7b-base": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
@@ -208,6 +209,7 @@ fn generate_obfuscated_constants() {
   "torch_cpu_index": "https://download.pytorch.org/whl/cpu",
   "markers": {
     "faster-whisper": "faster_whisper",
+    "ctc": "uroman",
     "omnivoice": "omnivoice",
     "chatterbox": "chatterbox",
     "qwen": "qwen_tts"
@@ -234,6 +236,18 @@ fn generate_obfuscated_constants() {
     "torch==2.8.0",
     "torchaudio==2.8.0"
   ],
+  "ctc_deps": [
+    "numpy>=2.0.0,<2.5.0",
+    "transformers>=5.3.0,<6.0.0",
+    "safetensors>=0.7.0",
+    "tokenizers>=0.22.0",
+    "uroman",
+    "num2words",
+    "huggingface_hub>=0.30.0",
+    "hf-xet>=1.0.0",
+    "tqdm>=4.66.0",
+    "certifi"
+  ],
   "omnivoice_deps": [
     "numpy>=2.0.0,<2.5.0",
     "soundfile>=0.13.0",
@@ -243,6 +257,8 @@ fn generate_obfuscated_constants() {
     "transformers>=5.3.0,<6.0.0",
     "safetensors>=0.7.0",
     "tokenizers>=0.22.0",
+    "uroman",
+    "num2words",
     "pydub>=0.25.1",
     "webdataset>=1.0.0",
     "tensorboardX>=2.6.0",

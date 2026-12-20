@@ -33,8 +33,13 @@ _DEFAULT_DEV_RELOAD_DEPENDENTS: dict[str, tuple[str, ...]] = {
         "voxlab_sidecar.subtitle_optimizer",
     ),
     "voxlab_sidecar.pronunciation": (
+        "voxlab_sidecar.ctc_aligner",
         "voxlab_sidecar.audio_quality",
         "voxlab_sidecar.audio_ops",
+        "voxlab_sidecar.subtitle_optimizer",
+    ),
+    "voxlab_sidecar.ctc_aligner": (
+        "voxlab_sidecar.audio_quality",
         "voxlab_sidecar.subtitle_optimizer",
     ),
     "voxlab_sidecar.audio_quality": (
@@ -627,11 +632,21 @@ def main(argv: list[str] | None = None) -> int:
         from . import audio_ops
         from . import number_normalizer
         from . import pronunciation
+        from . import ctc_aligner
         from . import audio_quality
         from . import subtitle_optimizer
 
+        server.register_light(
+            "ctc.status",
+            lambda params: ctc_aligner.CtcAlignerManager.get_instance().status(params.get("modelsDir")),
+        )
+        server.register_heavy(
+            "ctc.unload",
+            lambda _m, _p, _ctx: (ctc_aligner.CtcAlignerManager.get_instance().unload(), {"unloaded": True})[1],
+        )
+
         _ensure_fresh_qc_modules = _create_dev_module_reloader(
-            [number_normalizer, pronunciation, audio_quality, audio_ops, subtitle_optimizer]
+            [number_normalizer, pronunciation, ctc_aligner, audio_quality, audio_ops, subtitle_optimizer]
         )
         ensure_fresh_qc_modules = _ensure_fresh_qc_modules
 
@@ -718,6 +733,7 @@ def main(argv: list[str] | None = None) -> int:
                 language=language,
                 chunk_count=chunk_count,
                 debug_validation_report=validation_report,
+                models_dir=params.get("modelsDir"),
             )
             srt_content = subtitle_optimizer.export_cues_to_srt(cues)
             return {

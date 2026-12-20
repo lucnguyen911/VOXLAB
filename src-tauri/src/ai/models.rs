@@ -68,6 +68,21 @@ pub const MODELS: &[ModelSpec] = &[
         required_files: &["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"],
     },
     ModelSpec {
+        id: "mms-300m-1130-forced-aligner",
+        kind: "aligner",
+        engine: "ctc",
+        runtime: "core",
+        display_name: "MMS-300M CTC Forced Aligner",
+        approx_size_mb: 1205,
+        required_files: &[
+            "config.json",
+            "model.safetensors",
+            "preprocessor_config.json",
+            "tokenizer_config.json",
+            "vocab.json",
+        ],
+    },
+    ModelSpec {
         id: "omnivoice",
         kind: "tts",
         engine: "omnivoice",
@@ -304,6 +319,9 @@ mod tests {
         assert!(!c.installed && c.spec.runtime == "chatterbox");
         let q = result.iter().find(|m| m.spec.id == "qwen3-tts-1.7b-base").unwrap();
         assert!(!q.installed && q.spec.runtime == "qwen");
+        let ctc = result.iter().find(|m| m.spec.id == "mms-300m-1130-forced-aligner").unwrap();
+        assert!(!ctc.installed && ctc.spec.kind == "aligner" && ctc.spec.engine == "ctc" && ctc.spec.runtime == "core");
+        assert!(ctc.missing_files.contains(&"model.safetensors".to_string()));
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

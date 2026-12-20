@@ -288,6 +288,16 @@ export class LocalAiServices {
       }
     }
 
+    // When switching to heavy external TTS runtimes (Qwen/Chatterbox), release Whisper ASR VRAM while keeping CTC hot
+    if (caps.runtime !== "core" && this.loadedAsrKey) {
+      this.loadedAsrKey = null;
+      try {
+        await this.call("core", "asr.unload", {}, onProgress);
+      } catch {
+        // ignore unload error
+      }
+    }
+
     await this.call(caps.runtime, "tts.load", { engine: caps.engine, modelDir, device: s.device }, onProgress);
     this.loadedTts = { runtime: caps.runtime, key };
   }
@@ -517,9 +527,22 @@ export class LocalAiServices {
     return allResults;
   }
 
+  private async releaseExternalTtsIfNeeded(onProgress?: (pct: number, stage: string) => void) {
+    if (this.loadedTts && this.loadedTts.runtime !== "core") {
+      const prev = this.loadedTts;
+      this.loadedTts = null;
+      try {
+        await this.call(prev.runtime, "tts.unload", {}, onProgress);
+      } catch {
+        // ignore unload error
+      }
+    }
+  }
+
   async transcribe(audioPath: string, language: string | "auto", wordTimestamps: boolean,
                    onProgress?: (pct: number, stage: string) => void,
                    asrModelId?: string): Promise<TranscribeResult> {
+    await this.releaseExternalTtsIfNeeded(onProgress);
     const s = this.settings();
     const rawModel = asrModelId || s.asrModelId || "large-v3-turbo";
     const canonicalModelId = normalizeWhisperModelId(rawModel);
@@ -721,6 +744,9 @@ export class LocalAiServices {
     onProgress?: (pct: number, stage: string) => void
   ): Promise<MasterSubtitleResult> {
     const s = this.settings();
+    if (!params.scriptText?.trim()) {
+      await this.releaseExternalTtsIfNeeded(onProgress);
+    }
     const effectiveModel = normalizeWhisperModelId(
       params.asrModelId || s.asrModelId || "large-v3-turbo"
     );
@@ -752,6 +778,7 @@ export class LocalAiServices {
     language?: string;
     chunkCount?: number;
   }): Promise<MasterSubtitleResult> {
+    const s = this.settings();
     return this.call<MasterSubtitleResult>("core", "subtitle.optimize", {
       segments: params.segments,
       aspectRatio: params.aspectRatio || "16:9",
@@ -760,6 +787,7 @@ export class LocalAiServices {
       scriptText: params.scriptText,
       language: params.language || "en",
       chunkCount: params.chunkCount ?? 0,
+      modelsDir: s.modelsDir,
     });
   }
 

@@ -30,8 +30,8 @@ export function triggerAppUpdateModal(info: UpdateCheckResult): void {
 export async function checkAppUpdate(): Promise<UpdateCheckResult> {
   if (typeof window === "undefined" || !(window as any).__TAURI_INTERNALS__) {
     return {
-      currentVersion: "1.0.10",
-      latestVersion: "1.0.10",
+      currentVersion: "1.1.0",
+      latestVersion: "1.1.0",
       updateAvailable: false,
       isForced: false,
     };

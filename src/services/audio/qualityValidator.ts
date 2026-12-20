@@ -138,7 +138,9 @@ export function isReviewOutdated(
     return true;
   }
   if (currentAsrModel) {
-    if (!chunk.qualityReview.asrModelId || chunk.qualityReview.asrModelId !== currentAsrModel) {
+    const revModel = chunk.qualityReview.asrModelId;
+    const isCtcAlignedReview = revModel === "mms-300m-1130-forced-aligner";
+    if (!revModel || (!isCtcAlignedReview && revModel !== currentAsrModel)) {
       return true;
     }
   }

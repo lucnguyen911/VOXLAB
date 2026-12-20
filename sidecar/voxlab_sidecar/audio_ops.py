@@ -885,6 +885,7 @@ def assemble(_m: str, params: dict[str, Any], ctx: RequestContext) -> dict[str, 
                         trim_lead = min(rem_excess, max(0, lead_samples - safety_pad_samples))
                         if trim_lead > 0 and nxt_clip.size > trim_lead + safety_pad_samples:
                             processed_clips[i + 1] = _apply_edge_cosine_taper(nxt_clip[trim_lead:], sr, fade_ms=8.0)
+                            lead_trims[i + 1] += float(trim_lead) / float(sr)
                             next_lead_ms = max(0.0, next_lead_ms - (trim_lead * 1000.0 / float(sr)))
                             edge_metrics[i + 1]["leadingSilenceMs"] = int(round(next_lead_ms))
                     gap_ms = max(0.0, target_pause_ms - (cur_trail_ms + next_lead_ms))
@@ -1541,12 +1542,28 @@ def shape_internal_punctuation_pauses(
 
         guard_l = min(0.055, 0.32 * max(0.04, e1 - s1))
         guard_r = min(0.055, 0.32 * max(0.04, e2 - s2))
-        win_lo = max(0.0, max(s1 + guard_l, e1 - 0.09))
-        win_hi = min(total_dur, min(e2 - guard_r, max(e1, s2) + 0.09))
+        is_ctc_boundary = (
+            w_cur.get("tokenSource") == "ctc_aligner"
+            and w_next.get("tokenSource") == "ctc_aligner"
+        )
+        if is_ctc_boundary:
+            if s2 - e1 >= 0.03:
+                win_lo = max(0.0, e1)
+                win_hi = min(total_dur, s2)
+            else:
+                win_lo = max(0.0, max(s1 + guard_l, e1 - 0.02))
+                win_hi = min(total_dur, min(e2 - guard_r, s2 + 0.015))
+        else:
+            win_lo = max(0.0, max(s1 + guard_l, e1 - 0.09))
+            win_hi = min(total_dur, min(e2 - guard_r, max(e1, s2) + 0.09))
         if win_hi <= win_lo + 0.012:
             mid_b = 0.5 * (e1 + s2)
-            win_lo = max(0.0, mid_b - 0.025)
-            win_hi = min(total_dur, mid_b + 0.025)
+            if is_ctc_boundary and s2 > e1:
+                win_lo = max(0.0, min(e1, mid_b - 0.01))
+                win_hi = min(total_dur, max(s2, mid_b + 0.01))
+            else:
+                win_lo = max(0.0, mid_b - 0.025)
+                win_hi = min(total_dur, mid_b + 0.025)
         if win_hi <= win_lo + 0.008:
             continue
 
@@ -2007,23 +2024,6 @@ def _enforce_pauses_in_memory(
     else:
         has_target_punct = any(re.search(r"[,.;:!?…，、。；：！？]", d) for d in internal_delims)
 
-    if len(source_words) < 2 or not has_target_punct:
-        return (
-            {
-                "shaped": False,
-                "audioPath": audio_path,
-                "durationSec": orig_dur,
-                "sampleRate": sr,
-                "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
-                "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
-                "editsCount": 0,
-            },
-            mono,
-            sr,
-            [],
-            None,
-        )
-
     language = params.get("language")
     eff_language = aq.resolve_script_language(text, language)
     lang_code = None if (not eff_language or eff_language == "auto") else eff_language
@@ -2035,13 +2035,78 @@ def _enforce_pauses_in_memory(
 
     mgr_model_id: str | None = None
     whisper_model: Any = None
+    used_ctc_only = False
+    leading_trimmed_sec = 0.0
     precomputed = params.get("_precomputedAsrWords")
     detected_words: list[dict[str, Any]] = []
+
+    if not (isinstance(precomputed, list) and precomputed):
+        try:
+            from . import ctc_aligner
+
+            if ctc_aligner.CtcAlignerManager.is_available(models_dir):
+                ctc_aligned = ctc_aligner.align_script_words_for_audio(
+                    mono,
+                    sr,
+                    text,
+                    language=eff_language,
+                    models_dir=models_dir,
+                    pronunciation_mapping=pron_mapping,
+                )
+                if ctc_aligned and ctc_aligned.get("words"):
+                    trimmed_mono, leading_trimmed_sec = ctc_aligner.trim_leading_nonspeech_with_ctc(
+                        mono, sr, ctc_aligned
+                    )
+                    if leading_trimmed_sec > 0.0:
+                        mono = trimmed_mono
+                        orig_dur = round(mono.size / float(sr), 3)
+                        re_aligned = ctc_aligner.align_script_words_for_audio(
+                            mono,
+                            sr,
+                            text,
+                            language=eff_language,
+                            models_dir=models_dir,
+                            pronunciation_mapping=pron_mapping,
+                        )
+                        if re_aligned and re_aligned.get("words"):
+                            ctc_aligned = re_aligned
+                    detected_words = list(ctc_aligned["words"])
+                    active_model_id = ctc_aligner.MMS_FA_MODEL_ID
+                    mgr_model_id = ctc_aligner.MMS_FA_MODEL_ID
+                    used_ctc_only = True
+        except Exception as ctc_err:
+            log(f"[enforce_punctuation_pauses] CTC alignment fallback to Whisper: {ctc_err}")
+
+    if len(source_words) < 2 or not has_target_punct:
+        if leading_trimmed_sec > 0.0:
+            out_fmt = "mp3" if audio_path.lower().endswith(".mp3") else "wav"
+            write_audio_atomic(audio_path, mono, sr=sr, fmt=out_fmt)
+            _, edge_final = attenuate_leading_breath_and_measure_edges(mono, sr)
+        else:
+            edge_final = edge_initial
+        return (
+            {
+                "shaped": leading_trimmed_sec > 0.0,
+                "audioPath": audio_path,
+                "durationSec": orig_dur,
+                "sampleRate": sr,
+                "leadingSilenceMs": edge_final.get("leadingSilenceMs", 0),
+                "trailingSilenceMs": edge_final.get("trailingSilenceMs", 0),
+                "leadingTrimmedSec": leading_trimmed_sec,
+                "editsCount": 0,
+            },
+            mono,
+            sr,
+            detected_words,
+            mgr_model_id,
+        )
+
     if isinstance(precomputed, list) and precomputed:
         detected_words = aq.reanchor_asr_word_timestamps(
             [dict(w) for w in precomputed], mono, sr, text=text
         )
-    else:
+
+    if not detected_words:
         target_model_dir, canonical_id = resolve_whisper_model_dir(model_id, models_dir)
         if not target_model_dir:
             target_model_dir = find_whisper_model_dir(models_dir, model_id)
@@ -2202,34 +2267,54 @@ def _enforce_pauses_in_memory(
         lang_code=lang_code,
     )
 
-    if edits:
+    if edits or leading_trimmed_sec > 0.0:
+        out_audio = shaped_audio if edits else mono
         out_fmt = "mp3" if audio_path.lower().endswith(".mp3") else "wav"
-        write_audio_atomic(audio_path, shaped_audio, sr=sr, fmt=out_fmt)
-        final_mono = np.ascontiguousarray(shaped_audio, dtype=np.float32)
+        write_audio_atomic(audio_path, out_audio, sr=sr, fmt=out_fmt)
+        final_mono = np.ascontiguousarray(out_audio, dtype=np.float32)
         final_dur = round(final_mono.size / float(sr), 3)
         _, edge_final = attenuate_leading_breath_and_measure_edges(final_mono, sr)
-        updated_words = aq.reanchor_asr_word_timestamps(updated_words, final_mono, sr, text=text)
+        if edits and used_ctc_only:
+            try:
+                from . import ctc_aligner
+
+                re_ctc = ctc_aligner.align_script_words_for_audio(
+                    final_mono,
+                    sr,
+                    text,
+                    language=eff_language,
+                    models_dir=models_dir,
+                    pronunciation_mapping=pron_mapping,
+                )
+                if re_ctc and re_ctc.get("words"):
+                    updated_words = list(re_ctc["words"])
+            except Exception:
+                pass
+        elif edits:
+            updated_words = aq.reanchor_asr_word_timestamps(updated_words, final_mono, sr, text=text)
     else:
         final_mono = mono
         final_dur = orig_dur
         edge_final = edge_initial
 
-    # Cache primary ASR words against the final file on disk so immediate Post-QC skips primary Whisper
-    aq.cache_primary_asr_words(audio_path, active_model_id, lang_code, updated_words)
-    if str(model_id) != active_model_id:
-        aq.cache_primary_asr_words(audio_path, str(model_id), lang_code, updated_words)
-    if mgr_model_id and mgr_model_id not in {active_model_id, str(model_id)}:
-        aq.cache_primary_asr_words(audio_path, mgr_model_id, lang_code, updated_words)
+    if not used_ctc_only:
+        # Cache primary ASR words against the final file on disk so immediate Post-QC skips primary Whisper
+        aq.cache_primary_asr_words(audio_path, active_model_id, lang_code, updated_words)
+        if str(model_id) != active_model_id:
+            aq.cache_primary_asr_words(audio_path, str(model_id), lang_code, updated_words)
+        if mgr_model_id and mgr_model_id not in {active_model_id, str(model_id)}:
+            aq.cache_primary_asr_words(audio_path, mgr_model_id, lang_code, updated_words)
 
     resolved_model_id = mgr_model_id or active_model_id
     return (
         {
-            "shaped": bool(edits),
+            "shaped": bool(edits or leading_trimmed_sec > 0.0),
             "audioPath": audio_path,
             "durationSec": final_dur,
             "sampleRate": sr,
             "leadingSilenceMs": edge_final.get("leadingSilenceMs", 0),
             "trailingSilenceMs": edge_final.get("trailingSilenceMs", 0),
+            "leadingTrimmedSec": leading_trimmed_sec,
             "editsCount": len(edits),
             "edits": edits,
         },

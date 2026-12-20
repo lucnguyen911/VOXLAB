@@ -1262,6 +1262,8 @@ LEXICAL_FINITE_VERBS: set[str] = {
     "fed", "fled", "bled", "bred", "led", "sped", "ate", "bit", "hid", "fell", "held", "said",
     "paid", "laid", "raised", "shattered", "crushed", "tripled", "doubled", "surged", "plunged",
     "soared", "tumbled", "spiked", "peaked",
+    "solve", "solves", "solved", "feel", "feels", "felt", "understand", "understands", "understood",
+    "carry", "carries", "carried", "raise", "raises", "raised",
 }
 
 # Invariant past/present verb homographs that can also be nouns/adjectives ('set', 'cut', 'put', 'split', 'read').
@@ -1295,7 +1297,7 @@ def _is_contextual_invariant_finite_verb(
     )
 
 
-COMMON_FINITE_VERBS_AND_AUX: set[str] = MODAL_AND_AUX_VERBS | LEXICAL_FINITE_VERBS
+COMMON_FINITE_VERBS_AND_AUX: set[str] = MODAL_AND_AUX_VERBS | LEXICAL_FINITE_VERBS | {"remain", "remains", "remained"}
 
 
 def _analyze_clause_subject_structure(
@@ -1317,6 +1319,7 @@ def _analyze_clause_subject_structure(
             "is_subject_np": False,
             "has_post_modifier": False,
             "has_earlier_verb": False,
+            "closes_heavy_rel_clause": False,
         }
 
     subordinating_clause_conj = (
@@ -1355,7 +1358,13 @@ def _analyze_clause_subject_structure(
             for m in range(sentence_floor, k - 1):
                 tok_m = source_words_clean[m]
                 prev_m = source_words_clean[m - 1] if m > sentence_floor else ""
-                if tok_m in MODAL_AND_AUX_VERBS or (tok_m in LEXICAL_FINITE_VERBS and prev_m not in DET_AND_POSSESSIVE_SET):
+                if tok_m in MODAL_AND_AUX_VERBS:
+                    verb_before_and = True
+                    break
+                if tok_m in LEXICAL_FINITE_VERBS and prev_m not in DET_AND_POSSESSIVE_SET:
+                    delim_after_m = delimiters[m + 1] if (delimiters and m + 1 < len(delimiters)) else ""
+                    if "," in delim_after_m and any(w in ("and", "or") for w in source_words_clean[m + 1 : k]):
+                        continue
                     verb_before_and = True
                     break
             if verb_before_and:
@@ -1379,6 +1388,11 @@ def _analyze_clause_subject_structure(
             # Exclude 'think'/'believe'/'know' complement clause introductions ('if you think tolerance stack up and casting defects will')
             if tok_c in ("think", "believe", "know", "hope", "say", "said", "confirm", "confirmed", "reveal", "revealed", "mean", "means", "meant"):
                 continue
+            # Exclude verb/noun homographs immediately followed by a comma inside a serial list before 'and'/'or'
+            # (e.g. 'Soft labor costs, municipal permitting delays, and custom rooftop wiring | ate')
+            delim_after_tok = delimiters[abs_idx + 1] if (delimiters and abs_idx + 1 < len(delimiters)) else ""
+            if "," in delim_after_tok and any(w in ("and", "or") for w in source_words_clean[abs_idx + 1 : src_idx1 + 1]):
+                continue
             has_earlier_verb = True
             break
 
@@ -1390,6 +1404,8 @@ def _analyze_clause_subject_structure(
     prep_modifiers = {
         "in", "of", "on", "at", "for", "with", "from", "by", "to", "into",
         "between", "under", "over", "across", "through", "without", "within", "near", "around",
+        "inside", "outside", "behind", "beneath", "beyond", "above", "below",
+        "toward", "towards", "during", "after", "before",
         "and", "or",
     }
 
@@ -1423,12 +1439,33 @@ def _analyze_clause_subject_structure(
         and any(t in prep_modifiers for t in subj_earlier[1:])
     )
 
+    closes_heavy_rel_clause = False
+    if (
+        clause_start > 0
+        and source_words_clean[clause_start - 1] in {"who", "that", "which", "whose", "whom"}
+        and constituent_len >= 4
+    ):
+        # Verify at least one non-verb head word precedes the relative pronoun inside the same sentence
+        _rel_idx = clause_start - 1
+        _sent_lo = max(0, _rel_idx - 12)
+        for _m in range(_rel_idx, _sent_lo, -1):
+            if delimiters and _m < len(delimiters) and has_punctuation_boundary(delimiters[_m], source_words[_m] if _m < len(source_words) else ""):
+                _sent_lo = _m
+                break
+        if any(
+            source_words_clean[_m]
+            and source_words_clean[_m] not in (MODAL_AND_AUX_VERBS | DET_AND_POSSESSIVE_SET)
+            for _m in range(_sent_lo, _rel_idx)
+        ):
+            closes_heavy_rel_clause = True
+
     return {
         "clause_start": clause_start,
         "constituent_len": constituent_len,
         "is_subject_np": is_subject_np,
         "has_post_modifier": has_post_modifier,
         "has_earlier_verb": has_earlier_verb,
+        "closes_heavy_rel_clause": closes_heavy_rel_clause,
     }
 
 
@@ -1512,7 +1549,15 @@ def is_prosodic_phrase_boundary(
         return False
 
     # Do not treat determiner/preposition + immediate complement as PPB
-    if c1 in (DET_AND_POSSESSIVE_SET | CONSTITUENT_INITIAL_FUNCTION_WORDS):
+    # (except locative/directional adverbs closing a heavy subject NP before a finite verb/modal, e.g. 'Model Y outside | can')
+    _locative_np_closers = {
+        "outside", "inside", "below", "above", "behind", "ahead",
+        "abroad", "overseas", "away", "nearby", "here", "there",
+    }
+    if c1 in (DET_AND_POSSESSIVE_SET | CONSTITUENT_INITIAL_FUNCTION_WORDS) and not (
+        c1 in _locative_np_closers
+        and c2 in (COMMON_FINITE_VERBS_AND_AUX | {"can", "cannot", "could", "will", "would", "should", "may", "might", "must"})
+    ):
         return False
 
     prev_c = source_words_clean[src_idx1 - 1] if (src_idx1 is not None and src_idx1 > 0) else ""
@@ -1531,6 +1576,7 @@ def is_prosodic_phrase_boundary(
     is_subject_np = bool(clause_info["is_subject_np"])
     has_post_modifier = bool(clause_info["has_post_modifier"])
     has_earlier_verb = bool(clause_info["has_earlier_verb"])
+    closes_heavy_rel_clause = bool(clause_info.get("closes_heavy_rel_clause"))
 
     prev2_c = source_words_clean[src_idx1 - 2] if (src_idx1 is not None and src_idx1 >= 2) else ""
     # For 'to', only allow PPB when 'to' follows a clear Noun/NP object or Proper Noun (e.g. 'named Idra | to build', 'the brake pads | to retract'),
@@ -1544,6 +1590,7 @@ def is_prosodic_phrase_boundary(
             or prev2_c in DET_AND_POSSESSIVE_SET
             or c1.endswith(("tion", "sion", "ment", "ness", "ity", "ship", "ance", "ence"))
             or is_version_or_number_token(w1_raw)
+            or (is_version_or_number_token(prev_c) and c1 not in LEXICAL_FINITE_VERBS)
         )
         return bool(is_np_object_before_to)
 
@@ -1564,7 +1611,13 @@ def is_prosodic_phrase_boundary(
             "in", "on", "at", "from", "with", "for", "by", "under", "over",
             "between", "into", "onto", "within", "without", "through", "across", "against",
         )
-        if src_idx1 is not None and is_attributive_prep and not has_earlier_verb and constituent_len <= 3:
+        if (
+            src_idx1 is not None
+            and is_attributive_prep
+            and not has_earlier_verb
+            and constituent_len <= 3
+            and not (c2 == "without" and len(next_c) >= 5 and next_c.endswith("ing"))
+        ):
             return False
         # Do not treat Verb + Particle ('breaks | down', 'heating | up', 'wiping | out', 'poured | into') as PPB
         # unless `c1` is actually a noun object (preceded by a determiner/modifier or after an earlier verb in the clause).
@@ -1584,8 +1637,9 @@ def is_prosodic_phrase_boundary(
     # are NEVER prosodic phrase boundaries.
     if (
         c2 in COMMON_FINITE_VERBS_AND_AUX
+        or c2 == "cannot"
         or _is_contextual_3sg_finite_verb(
-            c1, c2, prev_c, is_subject_np, constituent_len, allow_heavy_subject=True
+            c1, c2, prev_c, is_subject_np or closes_heavy_rel_clause, constituent_len, allow_heavy_subject=True
         )
         or _is_contextual_invariant_finite_verb(
             source_words_clean, src_idx2, c1, c2, is_subject_np=is_subject_np
@@ -1598,8 +1652,28 @@ def is_prosodic_phrase_boundary(
             and next_c in (DET_AND_POSSESSIVE_SET | _PREPOSITION_OPENERS)
         )
     ):
-        if src_idx1 is None or not is_subject_np:
+        if src_idx1 is None:
             return False
+        if closes_heavy_rel_clause:
+            return True
+        if not is_subject_np:
+            _is_post_obj_passive_pp = (
+                has_earlier_verb
+                and constituent_len >= 4
+                and next_c in {"for", "in", "on", "at", "by", "to", "from", "with", "into", "under", "over", "as"}
+                and c2 in {
+                    "built", "made", "driven", "found", "held", "kept", "known", "shown", "seen",
+                    "sold", "sent", "left", "drawn", "written", "chosen", "taken", "given", "paid", "laid",
+                }
+            )
+            return bool(
+                _is_post_obj_passive_pp
+                or (
+                    not has_earlier_verb
+                    and constituent_len >= 10
+                    and c2 in {"can", "cannot", "could", "will", "would", "shall", "should", "may", "might", "must"}
+                )
+            )
         if c2 in MODAL_AND_AUX_VERBS:
             # Copulas and modals ('is', 'can', 'will') only allow a preceding break after a very heavy post-modified NP (>= 5 words)
             return bool(constituent_len >= 5 and has_post_modifier)
@@ -1622,12 +1696,89 @@ def is_prosodic_phrase_boundary(
         and c1 not in (non_participle_heads | DET_AND_POSSESSIVE_SET | CONSTITUENT_INITIAL_FUNCTION_WORDS)
     ):
         return True
+    # 3b. Boundary before a post-nominal passive -ed or irregular participle + preposition ('... deliveries | scheduled for', 'Model Y | built with')
+    _irreg_passive_participles = {
+        "built", "made", "driven", "found", "held", "kept", "known", "shown", "seen",
+        "sold", "sent", "left", "drawn", "written", "chosen", "taken", "given", "paid", "laid",
+    }
+    if (
+        constituent_len >= 4
+        and ((len(c2) >= 6 and c2.endswith("ed")) or c2 in _irreg_passive_participles)
+        and next_c in {"for", "in", "on", "at", "by", "to", "from", "with", "into", "under", "over", "as"}
+        and c1 not in (non_participle_heads | DET_AND_POSSESSIVE_SET | CONSTITUENT_INITIAL_FUNCTION_WORDS)
+    ):
+        return True
 
     # 4. Boundary before post-nominal reduced relative comparative ('vehicle | smaller than', 'particles | larger than')
     if c2 in ("smaller", "larger", "bigger", "lighter", "heavier", "cheaper", "higher", "lower", "stronger", "weaker") and next_c == "than":
         return True
 
+    # 5. Boundary before temporal adverbial adjuncts ('orders | earlier this year') or non-restrictive approximators ('motor | roughly the size')
+    if constituent_len >= 4 and (
+        c2 in ("earlier", "later")
+        or (c2 in ("roughly", "nearly", "approximately", "almost") and c1 not in (LEXICAL_FINITE_VERBS | PHRASE_HEAD_WORDS))
+    ):
+        return True
+
+    # 6. Heavy branching Subject NP + pre-verbal adverb + finite verb ('... plant in California | already shows')
+    if (
+        is_subject_np
+        and constituent_len >= 5
+        and (
+            (
+                has_post_modifier
+                and c2 in {
+                    "already", "still", "also", "never", "always", "often", "now", "currently",
+                    "rapidly", "quickly", "finally", "actually", "effectively", "directly",
+                    "eventually", "simply", "merely", "only",
+                }
+            )
+            or (len(c2) >= 6 and c2.endswith("ly"))
+        )
+        and (
+            next_c in COMMON_FINITE_VERBS_AND_AUX
+            or _is_contextual_3sg_finite_verb(c1, next_c, prev_c, True, constituent_len, allow_heavy_subject=True)
+            or (len(next_c) >= 5 and next_c.endswith("ed"))
+        )
+    ):
+        return True
+
+    # 7. Multi-word preposition / adjunct openers ('... early customers | ahead of')
+    if constituent_len >= 4 and (
+        (c2 in ("ahead", "instead", "regardless") and next_c == "of")
+        or (c2 in ("prior", "due") and next_c == "to")
+        or c2 in ("alongside", "versus")
+    ):
+        return True
+
+    # 8. Long constituent + manner/directional adverb + preposition ('... drive unit point | directly to')
+    if (
+        constituent_len >= 6
+        and ((len(c2) >= 5 and c2.endswith("ly")) or c2 in ("straight", "back", "right"))
+        and next_c in CONSTITUENT_INITIAL_FUNCTION_WORDS
+    ):
+        return True
+
+    # 9. Long constituent before purpose-clause 'just to' or temporal subordinator 'once'
+    if constituent_len >= 4 and ((c2 == "just" and next_c == "to") or c2 == "once"):
+        return True
+
+    # 10. Contrastive 'rather than' boundary
+    if constituent_len >= 2 and c2 == "rather" and next_c == "than":
+        return True
+
     return False
+
+
+def _is_uppercase_acronym_token(raw_w: str) -> bool:
+    t = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", str(raw_w or ""))
+    if not t:
+        return False
+    if "-" in t:
+        parts = [p for p in t.split("-") if p]
+        if len(parts) >= 2 and all(len(p) == 1 and p.isupper() for p in parts):
+            return True
+    return len(t) >= 2 and t.isupper() and t.isalpha()
 
 
 def classify_phrase_cohesion_pair(
@@ -1832,6 +1983,16 @@ def classify_phrase_cohesion_pair(
         and not (len(c2) >= 5 and c2.endswith(("ing", "ed")))
     ):
         return True, "tight_modifier_noun", max(0.24, 0.26 / eff_speed)
+
+    # 7. Pre-acronym / hyphenated initialism cohesion ('strict N-H-T-S-A', 'federal NHTSA', 'new FSD')
+    if (
+        _is_uppercase_acronym_token(tok2_raw)
+        and c1 not in (PROSODIC_CONJUNCTIONS | CLAUSE_BOUNDARY_CONJUNCTIONS)
+        and not is_prosodic_phrase_boundary(
+            source_words, source_words_clean, src_idx1, src_idx2, w1_raw, w2_raw, delimiters=delimiters
+        )
+    ):
+        return True, "tight_acronym_modifier", max(0.28, 0.30 / eff_speed)
 
     return False, "", default_min_pause
 
@@ -4270,7 +4431,7 @@ def _reduce_to_core_defects(issues: list[dict[str, Any]], asr_words: list[dict[s
                 "evidence": f"asr_substitution prob={prob:.2f}",
             })
         elif code == "EXTRA_WORD":
-            if iss.get("hyphenNumberToMisread"):
+            if iss.get("hyphenNumberToMisread") or iss.get("ctcDetected"):
                 kept.append(iss)
                 continue
             extra_issues.append(iss)
@@ -4464,6 +4625,8 @@ def _boundary_silence_interval(
     start2: float,
     end2: float,
     silence_rms_threshold: float | None = None,
+    max_win_end: float | None = None,
+    min_win_start: float | None = None,
 ) -> tuple[float, float, float]:
     """Return `(dur_sec, gap_start_sec, gap_end_sec)` for the longest contiguous silent run touching
     the boundary between two ASR words.
@@ -4474,8 +4637,8 @@ def _boundary_silence_interval(
     speech of the first word and touch the word boundary. Unvoiced fricatives (high zero-crossing rate) count
     as speech, not silence.
     """
-    win_start = start1
-    win_end = end2 + 0.6
+    win_start = max(start1, float(min_win_start)) if min_win_start is not None else start1
+    win_end = min(end2 + 0.6, float(max_win_end)) if max_win_end is not None else (end2 + 0.6)
     fallback_t = round(max(0.0, end1), 3)
     if end2 <= start1:
         return (0.0, fallback_t, fallback_t)
@@ -4797,6 +4960,13 @@ _NON_QUANTIFIER_PREV_WORDS = frozenset({
     "another", "only", "last", "first", "next", "number", "step", "part",
     "phase", "day", "year", "chapter", "section", "stage", "level", "option",
     "rule", "tier", "item", "point", "reason", "factor", "way",
+    "generation", "version", "model", "series", "gen", "mark", "class",
+    "type", "grade", "edition", "release", "unit", "line", "block", "batch", "v",
+})
+_QUANTIFIER_ALLOWED_CAP_PREV_WORDS = frozenset({
+    "in", "at", "on", "by", "for", "with", "from", "to", "of",
+    "the", "a", "an", "about", "around", "nearly", "roughly",
+    "over", "under", "only", "just", "every", "each",
 })
 
 
@@ -4820,7 +4990,17 @@ def _is_small_quantifier_noun_pair(
     if len(right) < 3 or _is_numeric_scope_word(right):
         return False
     if idx > 0 and not has_punctuation_boundary(delimiters[idx], source_words[idx]):
-        if src_clean[idx - 1] in _NON_QUANTIFIER_PREV_WORDS:
+        prev_clean = src_clean[idx - 1]
+        if prev_clean in _NON_QUANTIFIER_PREV_WORDS:
+            return False
+        raw_prev = source_words[idx - 1].strip(" ,.;:!?\"'()[]")
+        prev_at_sent_start = (idx - 1 == 0) or has_punctuation_boundary(delimiters[idx - 1], source_words[idx - 1])
+        if (
+            not prev_at_sent_start
+            and raw_prev
+            and raw_prev[0].isupper()
+            and prev_clean not in _QUANTIFIER_ALLOWED_CAP_PREV_WORDS
+        ):
             return False
     if right in (
         ENTITY_NON_PROPER_HEADS
@@ -4917,7 +5097,7 @@ def _is_tight_np_pp_modifier_pair(
         | COMMON_FINITE_VERBS_AND_AUX
         | PHRASE_OPENER_WORDS
         | _NON_HEAD_NOUN_ADVERBS_AND_PARTICLES
-    ) or _is_contextual_invariant_finite_verb(src_clean, idx + 1, left, right):
+    ) or _is_contextual_invariant_finite_verb(src_clean, idx + 1, left, right) or _is_contextual_3sg_finite_verb(left, right, prev_w, True, 2):
         return False
     if len(right) >= 5 and right.endswith(("ing", "ed", "ly")):
         return False
@@ -5170,6 +5350,8 @@ def _find_zero_that_embedded_subject_span(
         if k < idx and tok_k in LEXICAL_FINITE_VERBS and (k == 0 or src_clean[k - 1] not in DET_AND_POSSESSIVE_SET):
             return None
         head_tok = src_clean[k - 1]
+        if k >= 2 and src_clean[k - 2] in (CONSTITUENT_INITIAL_FUNCTION_WORDS | DET_AND_POSSESSIVE_SET):
+            continue
         if head_tok in _ZERO_THAT_COMPLEMENT_HEADS:
             subj_span = src_clean[k : idx + 1]
             # Post-punctuation participial discourse connectors (', meaning ...', ', indicating ...')
@@ -5442,6 +5624,10 @@ def detect_phrase_internal_pauses(
             and not is_pct_head_pair
             and not is_pre_num_mod_pair
             and not is_small_quant_noun_pair
+            and not (
+                left in {"outside", "inside", "below", "above", "behind", "ahead", "abroad", "overseas", "away", "nearby", "here", "there"}
+                and right in (COMMON_FINITE_VERBS_AND_AUX | {"can", "cannot", "could", "will", "would", "should", "may", "might", "must"})
+            )
         ) and (left in PHRASE_HEAD_WORDS)
         is_mod_noun_pair = (
             not is_quant_obj_prep_pair
@@ -5498,6 +5684,7 @@ def detect_phrase_internal_pauses(
         is_embedded_subj_split = embedded_subj_span is not None
         is_tight_cohesion_pair = False
         tight_cohesion_tag = ""
+        tight_cohesion_thresh = 0.0
         if not (
             is_quant_obj_prep_pair
             or is_pct_head_pair
@@ -5529,11 +5716,13 @@ def detect_phrase_internal_pauses(
                 "tight_preposition",
                 "tight_partitive_of",
                 "tight_determiner",
+                "tight_acronym_modifier",
                 "product_version",
                 "compound_proper_noun",
             ):
                 is_tight_cohesion_pair = True
                 tight_cohesion_tag = tc_kind
+                tight_cohesion_thresh = float(_tc_th)
         matched_any_cat = (
             is_quant_obj_prep_pair
             or is_pct_head_pair
@@ -5585,22 +5774,100 @@ def detect_phrase_internal_pauses(
         # Universal probability resilience for 1:1 script-matched pairs: when TTS unnaturally isolates a short
         # function/head word (e.g. "month, | or | more", "you | can"), Whisper's token confidence on the isolated
         # word often drops to 0.20-0.49 even though lexical identity is already matched and the anchor word is >= 0.75.
+        is_ctc_pair = (w1.get("tokenSource") == "ctc_aligner" and w2.get("tokenSource") == "ctc_aligner")
         w1_lex_ok = left_is_num or are_words_equivalent(left, asr_clean[j]) or _is_minor_word_variant(left, asr_clean[j])
         w2_lex_ok = right_is_num or are_words_equivalent(right, asr_clean[j + 1]) or _is_minor_word_variant(right, asr_clean[j + 1])
         min_req_prob = 0.20 if (w1_lex_ok and w2_lex_ok and max(p1, p2) >= 0.75) else 0.50
-        if min(p1, p2) < min_req_prob:
+        num_ctc_bypass = bool(
+            is_ctc_pair and ((left_is_num and p2 >= 0.70) or (right_is_num and p1 >= 0.70))
+        )
+        if min(p1, p2) < min_req_prob and not num_ctc_bypass:
             continue
         s1, e1 = float(w1.get("startSec", 0.0)), float(w1.get("endSec", 0.0))
         s2, e2 = float(w2.get("startSec", 0.0)), float(w2.get("endSec", 0.0))
+        max_win_end_ctc: float | None = None
+        if is_ctc_pair:
+            has_punct_after_w2 = (
+                i + 2 < len(delimiters)
+                and has_punctuation_boundary(delimiters[i + 2], source_words[i + 1])
+            )
+            next_w_start = float(asr_words[j + 2].get("startSec", e2 + 0.08)) if (j + 2) < len(asr_words) else (e2 + 0.08)
+            max_win_end_ctc = (
+                (e2 + 0.02)
+                if has_punct_after_w2
+                else min(e2 + 0.08, max(e2 + 0.02, next_w_start - 0.01))
+            )
+        min_win_start_ctc: float | None = None
+        if is_ctc_pair and use_ceiling_fallback and left.endswith(("ct", "pt", "kt", "ft", "st", "xt")):
+            min_win_start_ctc = max(s1, e1 - 0.06)
         silence, gap_s, gap_e = _boundary_silence_interval(
-            audio_data, sample_rate, s1, e1, s2, e2, silence_rms_threshold=sil_thresh
+            audio_data, sample_rate, s1, e1, s2, e2,
+            silence_rms_threshold=sil_thresh,
+            max_win_end=max_win_end_ctc,
+            min_win_start=min_win_start_ctc,
         )
+        if num_ctc_bypass and min(p1, p2) < min_req_prob:
+            use_ceiling_fallback = True
         is_fused_intensifier_pair = (not use_ceiling_fallback) and ((left, right) in _FUSED_INTENSIFIER_COLLOCATIONS)
         if use_ceiling_fallback:
-            if is_natural_ppb:
-                pair_threshold = max(0.50, 0.51 / eff_speed)
+            if is_ctc_pair:
+                left_is_non_numeric_point = (
+                    left == "point"
+                    and not right_is_num
+                    and (i == 0 or not is_version_or_number_token(source_words[i - 1]))
+                )
+                left_is_currency_boundary = (
+                    left in {"dollar", "dollars", "cent", "cents", "percent"}
+                    and not right_is_num
+                    and right not in {"a", "an", "per", "each", "more", "less", "off"}
+                )
+                heavy_num_subj_verb_ppb = bool(
+                    left_is_num
+                    and not right_is_num
+                    and right in LEXICAL_FINITE_VERBS
+                    and int(_analyze_clause_subject_structure(source_words, src_clean, delimiters, i)["constituent_len"]) >= 5
+                )
+                is_ctc_raw_ppb = is_natural_ppb or (
+                    (not blocked_by_numeric or right in PROSODIC_CONJUNCTIONS or left_is_non_numeric_point or left_is_currency_boundary or heavy_num_subj_verb_ppb)
+                    and is_prosodic_phrase_boundary(
+                        source_words, src_clean, i, i + 1, source_words[i], source_words[i + 1], delimiters=delimiters
+                    )
+                )
+                if is_ctc_raw_ppb:
+                    if right in {"can", "cannot", "could", "will", "would", "shall", "should", "may", "might", "must"}:
+                        pair_threshold = max(0.62, 0.62 / eff_speed)
+                    elif right in {"has", "have", "had"}:
+                        pair_threshold = max(0.48, 0.48 / eff_speed)
+                    elif right in {"is", "are", "was", "were"} and int(
+                        _analyze_clause_subject_structure(source_words, src_clean, delimiters, i)["constituent_len"]
+                    ) >= 8:
+                        pair_threshold = max(0.56, 0.56 / eff_speed)
+                    elif right in MODAL_AND_AUX_VERBS:
+                        pair_threshold = max(0.45, 0.45 / eff_speed)
+                    elif right in PROSODIC_CONJUNCTIONS or right in {
+                        "while", "when", "whereas", "because", "although", "though", "since", "unless", "until",
+                    }:
+                        pair_threshold = max(0.74, 0.74 / eff_speed)
+                    else:
+                        pair_threshold = max(0.56, 0.56 / eff_speed)
+                else:
+                    if left in {"that", "which", "who"} and len(right) >= 5 and right.endswith("ly"):
+                        pair_threshold = max(0.48, 0.48 / eff_speed)
+                    elif right in {"to", "for", "from", "into", "onto"}:
+                        pair_threshold = max(0.45, 0.45 / eff_speed)
+                    elif left.endswith("s") and right in {"ever", "still", "never", "already", "always", "often", "soon"}:
+                        pair_threshold = max(0.45, 0.45 / eff_speed)
+                    else:
+                        pair_threshold = max(0.42, UNPUNCTUATED_PAUSE_CEILING_SEC / eff_speed)
+            elif is_natural_ppb:
+                if right in COMMON_FINITE_VERBS_AND_AUX:
+                    pair_threshold = max(0.45, 0.45 / eff_speed)
+                else:
+                    pair_threshold = max(0.50, 0.51 / eff_speed)
             else:
                 pair_threshold = max(0.42, UNPUNCTUATED_PAUSE_CEILING_SEC / eff_speed)
+            if num_ctc_bypass and min(p1, p2) < min_req_prob:
+                pair_threshold = max(pair_threshold, 0.55 / eff_speed)
         else:
             pair_threshold = threshold
             if (
@@ -5609,6 +5876,14 @@ def detect_phrase_internal_pauses(
                 and (has_punctuation_boundary(delimiters[i], source_words[i]) or i >= 4)
             ):
                 pair_threshold = max(threshold, 0.52 / eff_speed)
+            elif is_ctc_pair and (
+                (left in ("or", "and") and i < len(delimiters) and "," in delimiters[i])
+                or (
+                    left in ("or", "and", "but", "yet", "so")
+                    and (i == 0 or (i < len(delimiters) and any(p in delimiters[i] for p in ".!?;:")))
+                )
+            ):
+                pair_threshold = max(threshold, 0.42 / eff_speed)
             elif embedded_subj_span is not None and (
                 len(embedded_subj_span) >= 4
                 or sum(_estimate_expected_syllables(t) for t in embedded_subj_span) >= 9
@@ -5617,6 +5892,38 @@ def detect_phrase_internal_pauses(
             elif is_quant_obj_prep_pair:
                 pair_threshold = max(threshold, 0.50 / eff_speed)
             elif is_post_comma_subj_split or is_verb_approx_obj_pair:
+                pair_threshold = max(threshold, 0.34 / eff_speed)
+            elif is_tight_cohesion_pair and tight_cohesion_tag == "tight_acronym_modifier":
+                pair_threshold = max(threshold, tight_cohesion_thresh)
+            elif (
+                is_ctc_pair
+                and tight_cohesion_tag == "compound_proper_noun"
+                and right in {"generation", "version", "series", "edition", "model"}
+            ):
+                pair_threshold = max(threshold, 0.38 / eff_speed)
+            elif (
+                is_ctc_pair
+                and is_mod_noun_pair
+                and i >= 1
+                and src_clean[i - 1] == "to"
+            ):
+                pair_threshold = max(threshold, 0.34 / eff_speed)
+            elif (
+                is_ctc_pair
+                and is_mod_noun_pair
+                and i >= 1
+                and src_clean[i - 1] == "the"
+                and left in {"entire", "whole", "full", "total", "complete", "overall", "main", "exact", "same"}
+            ):
+                pair_threshold = max(threshold, 0.38 / eff_speed)
+            elif (
+                is_ctc_pair
+                and is_head_pair
+                and left in {
+                    "between", "among", "against", "toward", "towards",
+                    "through", "across", "within", "without", "behind", "beyond", "beneath",
+                }
+            ):
                 pair_threshold = max(threshold, 0.34 / eff_speed)
             elif is_fused_intensifier_pair and gap_e > gap_s:
                 gs0 = max(0, int(round(gap_s * sample_rate)))
@@ -5788,6 +6095,7 @@ def _slice_ends_with_prev_context(
 
 _DOUBLE_SIB_CLUSTER_ENDINGS = ("sts", "sks", "sps")
 _SIB_VOWEL_SIB_ENDINGS = ("xes", "ses", "ces", "zes")
+_SIB_VOWEL_SIB_INTERWORD_ENDINGS = _SIB_VOWEL_SIB_ENDINGS + ("xas", "sas", "sis", "sus", "cis", "zis", "xis", "xus")
 
 
 def _zcr_24k_equiv(zcr_raw: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -6439,7 +6747,12 @@ def detect_misplaced_punctuation_pauses(
         if _voice_cut_sec(audio_data, sample_rate, mid_cur, mid_next) >= MISPLACED_PAUSE_MAX_PUNCT_CUT_SEC:
             continue
         early_cut = _voice_cut_sec(audio_data, sample_rate, mid_prev, mid_cur)
-        if early_cut < MISPLACED_PAUSE_MIN_EARLY_CUT_SEC:
+        min_cut_req = (
+            max(MISPLACED_PAUSE_MIN_EARLY_CUT_SEC, 0.11)
+            if clean_word(source_words[i - 1]).endswith(("t", "te", "k", "ke", "p", "pe", "ck", "pt", "kt"))
+            else MISPLACED_PAUSE_MIN_EARLY_CUT_SEC
+        )
+        if early_cut < min_cut_req:
             continue
 
         raw_prev = source_words[i - 1].strip(" ,.;:!?\"'()")
@@ -10558,9 +10871,12 @@ def detect_acoustic_stutter(
                     equal_asr_indices.update(range(a_item.orig_start, a_item.orig_end))
 
     intentional_repeats = set()
-    for idx in range(len(text_words) - 1):
-        if text_words[idx] and text_words[idx] == text_words[idx + 1]:
-            intentional_repeats.add(text_words[idx])
+    for idx in range(len(text_words)):
+        if not text_words[idx]:
+            continue
+        for nxt_k in range(idx + 1, min(len(text_words), idx + 3)):
+            if text_words[idx] == text_words[nxt_k]:
+                intentional_repeats.add(text_words[idx])
     for pm in eff_pron_mapping:
         exp_lets = pm.get("expectedLetters") or []
         for idx_l in range(len(exp_lets) - 1):
@@ -10662,6 +10978,7 @@ def detect_acoustic_stutter(
 
     issues: list[dict[str, Any]] = []
     detected_ranges: list[tuple[float, float]] = []
+    is_ctc_words = bool(asr_words and all(w.get("tokenSource") == "ctc_aligner" for w in asr_words))
 
     for k in range(len(bursts) - 1):
         for m_next in range(k + 1, min(len(bursts), k + 3)):
@@ -10837,9 +11154,16 @@ def detect_acoustic_stutter(
                             and min(p1, p2) >= 0.55
                         )
                         if has_cross_onset_vowel_restart:
+                            if is_ctc_words and whisper_model is None and (
+                                min(p1, p2) >= 0.85
+                                or (p2 >= 0.95 and p1 >= 0.45 and formant_sim < 0.88)
+                            ):
+                                continue
                             is_verified_stutter = True
                             stutter_word = word1_clean
                         elif has_cross_tail_onset_twin:
+                            if is_ctc_words and whisper_model is None and p2 >= 0.85:
+                                continue
                             if (
                                 equal_asr_indices
                                 and w_idx2 in equal_asr_indices
@@ -10862,9 +11186,11 @@ def detect_acoustic_stutter(
                             stutter_word = word2_clean
                         elif (
                             min(p1, p2) < 0.72
+                            and not (is_ctc_words and min(p1, p2) <= 0.005)
                             and not both_matched_cleanly
                             and len(cand_stutter_word) >= 3
                             and cand_stutter_word not in EN_MINOR_STOPWORDS
+                            and cand_stutter_word not in intentional_repeats
                             and not re.search(r"\d", word1_clean)
                             and not re.search(r"\d", word2_clean)
                             and float(b1.get("mean_zcr", 0.0)) < 0.20
@@ -10900,7 +11226,12 @@ def detect_acoustic_stutter(
                         re.search(r"(\b[a-zA-Z\u00C0-\u1EF9]{1,4})[-_]\1", word_raw, re.IGNORECASE)
                         or re.search(r"^([a-zA-Z\u00C0-\u1EF9]{1,3})\1+", word_clean)
                     )
-                    if is_stutter_text and cos_sim >= 0.90 and min_gap_rms <= 0.20 * min_burst_peak:
+                    if (
+                        is_stutter_text
+                        and cos_sim >= 0.90
+                        and min_gap_rms <= 0.20 * min_burst_peak
+                        and (whisper_model is not None or "-" in word_raw or "_" in word_raw or formant_sim >= 0.85)
+                    ):
                         is_verified_stutter = True
                         stutter_word = word_clean
                     else:
@@ -11117,6 +11448,17 @@ def detect_acoustic_stutter(
                                     if pair_cleared:
                                         cleared_intra_word_indices.add(w_idx1)
                                         continue
+                            elif is_ctc_words and whisper_model is None and (
+                                (expected_syl >= 2 and w_prob >= 0.72)
+                                or (expected_syl >= 3 and w_prob >= 0.65)
+                                or (expected_syl == 1 and w_prob >= 0.75 and float(b2["end_sec"]) > (w_en + 0.04))
+                                or (expected_syl == 1 and float(b2["end_sec"]) > (w_en + 0.06))
+                                or (expected_syl == 1 and w_prob >= 0.90 and (w_en - w_st) <= 0.26 and len(word_clean) <= 4)
+                                or (w_prob == 0.0 and float(b1["start_sec"]) < (w_st - 0.12))
+                                or float(b2["end_sec"]) > (w_en + 0.12)
+                                or _is_uppercase_acronym_token(str(asr_words[w_idx1].get("word", "")))
+                            ):
+                                continue
                             is_verified_stutter = True
                             stutter_word = word_clean
                 elif w_idx1 is None and w_idx2 is not None and m_next == k + 1:
@@ -11490,6 +11832,36 @@ def detect_acoustic_stutter(
             p3_asr_raw,
             counterpart_clean=set(p3_src_clean),
         )
+        def _ctc_sib_v_sib_is_natural(
+            rms_arr: np.ndarray,
+            zcr_arr: np.ndarray,
+            fsec: float,
+            v_start: int,
+            v_end: int,
+            cf1: int,
+            pre_end: int,
+            coda_pk_val: float,
+        ) -> bool:
+            if pre_end > cf1:
+                voiced_mid = (rms_arr[cf1:pre_end] >= 0.0035) & (zcr_arr[cf1:pre_end] < 0.20)
+                run_v = 0
+                best_v = 0
+                for flg in voiced_mid:
+                    if flg:
+                        run_v += 1
+                        if run_v > best_v:
+                            best_v = run_v
+                    else:
+                        run_v = 0
+                if (best_v * fsec) >= 0.050:
+                    return True
+                if (int(np.sum((rms_arr[cf1:pre_end] >= 0.0045) & (zcr_arr[cf1:pre_end] < 0.20))) * fsec) >= 0.025:
+                    return True
+            vowel_pk_val = float(np.max(rms_arr[v_start : v_end + 1])) if v_end >= v_start else 0.0
+            if vowel_pk_val > 0.0 and (coda_pk_val / vowel_pk_val) < 0.14:
+                return True
+            return False
+
         p3_pairs: list[tuple[int, int, bool]] = []
         p3_matcher = difflib.SequenceMatcher(
             None, [s.canonical for s in p3_src_spans], [a.canonical for a in p3_asr_spans], autojunk=False
@@ -11544,7 +11916,7 @@ def detect_acoustic_stutter(
                 sw1, sw2 = p3_src_clean[si], p3_src_clean[si + 1]
                 has_punct = has_punctuation_boundary(p3_delims[si + 1], p3_src_words[si + 1])
                 is_double_sib_cluster = bool(sw1 and sw1.endswith(_DOUBLE_SIB_CLUSTER_ENDINGS))
-                is_sib_v_sib = bool(sw1 and len(sw1) >= 4 and sw1.endswith(_SIB_VOWEL_SIB_ENDINGS))
+                is_sib_v_sib = bool(sw1 and len(sw1) >= 4 and sw1.endswith(_SIB_VOWEL_SIB_INTERWORD_ENDINGS))
                 is_double_sib_any = is_double_sib_cluster or is_sib_v_sib
                 if (
                     not sw1
@@ -11679,7 +12051,11 @@ def detect_acoustic_stutter(
                                             onset_cos_sim = float(
                                                 np.dot(_sibilant_spec32(b1_wave), _sibilant_spec32(att_wave))
                                             )
-                                            if onset_cos_sim >= 0.82:
+                                            if onset_cos_sim >= 0.82 and len(sw2) > 1 and not (
+                                                is_ctc_words
+                                                and sw1.endswith(("ts", "ds", "ps", "ks", "cks", "ped", "ked", "pt", "kt", "ct", "ft", "lt", "nt", "rt", "st", "ld", "nd", "rd", "ch", "tch", "sh", "x"))
+                                                and sw2.startswith(("t", "d", "p", "k", "s", "z"))
+                                            ):
                                                 left_nb = p3_src_clean[si - 1] if si > 0 else ""
                                                 right_nb = (
                                                     p3_src_clean[si + 2]
@@ -11806,6 +12182,8 @@ def detect_acoustic_stutter(
                         min_pre_sil = 0.045 if sw2_starts_sib else 0.040
                         max_pre_sil = 0.160 if has_punct else 0.350
                     min_post_sil = 0.150 if is_double_sib_any else (0.140 if sw2_starts_sib else 0.100)
+                    if is_ctc_words and is_double_sib_cluster:
+                        min_pre_sil = max(min_pre_sil, 0.105)
                     for idx_i, (ist, ien) in enumerate(islands):
                         dur_i = (ien - ist) * fsec5
                         if not (min_dur_i <= dur_i <= 0.350):
@@ -11862,6 +12240,13 @@ def detect_acoustic_stutter(
                             continue
                         if is_compact_double_sib and (
                             pk_i < 0.65 * coda_pk or min_pre_rms > min(0.0025, 0.12 * pk_i)
+                        ):
+                            continue
+                        if is_ctc_words and is_sib_v_sib and (
+                            _ctc_sib_v_sib_is_natural(
+                                rms_5, zcr_5, fsec5, f_s1, v1_end, c_f1, pre_gap_end, coda_pk
+                            )
+                            or (has_punct and post_sil >= 0.15 and p1_w >= 0.95)
                         ):
                             continue
                         coda_wave = mono[c_f0_pure * hop5 : min(mono.size, c_f1 * hop5 + win15)]
@@ -11995,6 +12380,8 @@ def detect_acoustic_stutter(
                             pre_sil_l = (pre_ge - pre_gs) * fsec5
                             min_pre_rms_l = float(np.min(rms_5[pre_gs:pre_ge]))
                             min_pre_l = 0.045 if is_last_sib_v_sib else 0.040
+                            if is_ctc_words and is_last_double_cluster:
+                                min_pre_l = max(min_pre_l, 0.105)
                             max_pre_l = 0.180 if is_last_sib_v_sib else 0.160
                             req_pre_rms_l = min(0.0025, 0.15 * pk_l) if is_last_sib_v_sib else min(0.0035, 0.20 * pk_l)
                             if not (min_pre_l <= pre_sil_l <= max_pre_l) or min_pre_rms_l > req_pre_rms_l:
@@ -12018,6 +12405,10 @@ def detect_acoustic_stutter(
                             if is_last_double_cluster and span_l < 0.220:
                                 continue
                             if compact_l and (pk_l < 0.65 * coda_pk_l or min_pre_rms_l > min(0.0025, 0.12 * pk_l)):
+                                continue
+                            if is_ctc_words and is_last_sib_v_sib and _ctc_sib_v_sib_is_natural(
+                                rms_5, zcr_5, fsec5, f_sl, vl_end, cf1_l, pre_ge, coda_pk_l
+                            ):
                                 continue
                             isl_w_l = mono[(fvl + ist_l) * hop5 : min(mono.size, (fvl + ien_l) * hop5 + win15)]
                             coda_w_l = mono[cf0_l_pure * hop5 : min(mono.size, cf1_l * hop5 + win15)]
@@ -14662,6 +15053,234 @@ def get_cached_primary_asr_words(
         return None
 
 
+def _finalize_quality_result(
+    alignment_issues: list[dict[str, Any]],
+    detected_words: list[dict[str, Any]],
+    metrics: dict[str, Any],
+    *,
+    active_model_id: str,
+    dur: float,
+    sample_rate: int,
+    checked_at: float,
+    audio_path: str,
+) -> dict[str, Any]:
+    """Package Post-QC result with sorted issues and clean word timestamps."""
+    error_issues = [i for i in alignment_issues if i.get("severity") == "error"]
+    warning_issues = [i for i in alignment_issues if i.get("severity") == "warning"]
+    unverified_issues = [i for i in alignment_issues if i.get("severity") == "unverified"]
+
+    exported_words = [
+        {
+            "word": str(w.get("word") or ""),
+            "startSec": round(float(w.get("startSec", 0.0)), 3),
+            "endSec": round(float(w.get("endSec", 0.0)), 3),
+            "probability": round(float(w.get("probability", 1.0)), 4),
+        }
+        for w in (detected_words or [])
+        if str(w.get("word") or "").strip()
+    ]
+
+    if error_issues:
+        status = "error"
+        summary = error_issues[0]["message"]
+    elif warning_issues:
+        status = "warning"
+        summary = warning_issues[0]["message"]
+    elif unverified_issues:
+        status = "unverified"
+        summary = unverified_issues[0]["message"]
+    else:
+        status = "pass"
+        summary = "Đạt"
+
+    return {
+        "status": status,
+        "issues": alignment_issues,
+        "metrics": metrics,
+        "words": exported_words,
+        "summary": summary,
+        "durationSec": dur,
+        "sampleRate": sample_rate,
+        "checkedAt": checked_at,
+        "audioPath": audio_path,
+        "asrModelId": active_model_id,
+    }
+
+
+def _validate_quality_ctc_only(
+    audio_path: str,
+    text: str,
+    *,
+    eff_language: str,
+    models_dir: str | None,
+    speed: float,
+    dur: float,
+    info: dict[str, Any],
+    cached_mono: np.ndarray | None,
+    checked_at: float,
+    t_stage0: float,
+    t_tech_ms: float,
+    pronunciation_mapping: list[dict[str, Any]] | None,
+    pronunciation_rules: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Run Pure-CTC Post-QC (MMS-300M + Python prosody/waveform rules, 0% Whisper)."""
+    from . import ctc_aligner
+
+    if not text or not text.strip() or not ctc_aligner.CtcAlignerManager.is_available(models_dir):
+        return None
+
+    data_wave = cached_mono
+    sr_wave = int(info.get("sampleRate", 0) or 0)
+    if data_wave is None or sr_wave <= 0:
+        try:
+            import soundfile as sf
+
+            data_raw, sr_wave = sf.read(audio_path, dtype="float32", always_2d=True)
+            data_wave = data_raw.mean(axis=1)
+        except Exception as rd_err:
+            log(f"[audio_quality] CTC read audio failed: {rd_err}")
+            return None
+
+    ctc_res = ctc_aligner.validate_chunk_ctc_only(
+        data_wave,
+        sr_wave,
+        text,
+        language=eff_language,
+        models_dir=models_dir,
+        pronunciation_mapping=pronunciation_mapping,
+    )
+    if ctc_res is None:
+        return None
+
+    t_ctc_ms = float(ctc_res.get("timingMs") or 0.0)
+    detected_words: list[dict[str, Any]] = list(ctc_res.get("words") or [])
+    alignment_issues: list[dict[str, Any]] = list(ctc_res.get("issues") or [])
+
+    t_align0 = time.perf_counter()
+    _, metrics = analyze_word_alignment_issues(
+        text,
+        detected_words,
+        speed=speed,
+        language=eff_language,
+        audio_duration_sec=dur,
+        return_metrics=True,
+        audio_data=data_wave,
+        sample_rate=sr_wave,
+        audio_path=audio_path,
+        whisper_model=None,
+        pronunciation_mapping=pronunciation_mapping,
+        pronunciation_rules=pronunciation_rules,
+        envelope=None,
+        core_scope=True,
+        skip_legacy_pauses=True,
+    )
+    t_align_ms = round((time.perf_counter() - t_align0) * 1000.0, 2)
+
+    def _near_existing(cand: dict[str, Any]) -> bool:
+        c_tr = cand.get("timeRange") or [0.0, 0.0]
+        c0 = float(c_tr[0])
+        c1 = float(c_tr[1] if len(c_tr) > 1 else c0)
+        return any(
+            iss.get("timeRange")
+            and (
+                abs(c0 - float(iss["timeRange"][0])) <= 0.35
+                or (min(c1, float(iss["timeRange"][1])) - max(c0, float(iss["timeRange"][0]))) >= 0.05
+            )
+            for iss in alignment_issues
+        )
+
+    t_stut0 = time.perf_counter()
+    try:
+        for st_iss in detect_acoustic_stutter(
+            data_wave,
+            sr_wave,
+            text=text,
+            asr_words=detected_words,
+            language=eff_language,
+            pronunciation_mapping=pronunciation_mapping,
+            pronunciation_rules=pronunciation_rules,
+            whisper_model=None,
+        ):
+            if not _near_existing(st_iss):
+                alignment_issues.append(st_iss)
+    except Exception as st_err:
+        log(f"[audio_quality] CTC acoustic stutter check error: {st_err}")
+    t_stut_ms = round((time.perf_counter() - t_stut0) * 1000.0, 2)
+
+    t_pause0 = time.perf_counter()
+    try:
+        for p_iss in detect_phrase_internal_pauses(text, detected_words, data_wave, sr_wave, speed=speed):
+            if not _near_existing(p_iss):
+                alignment_issues.append(p_iss)
+    except Exception as p_err:
+        log(f"[audio_quality] CTC phrase pause check failed: {p_err}")
+
+    misplaced_issues: list[dict[str, Any]] = []
+    try:
+        misplaced_issues = detect_misplaced_punctuation_pauses(text, detected_words, data_wave, sr_wave)
+        alignment_issues.extend(misplaced_issues)
+    except Exception as mp_err:
+        log(f"[audio_quality] CTC misplaced pause check failed: {mp_err}")
+
+    try:
+        for sk_iss in detect_skipped_clause_pauses(text, detected_words, data_wave, sr_wave, speed=speed):
+            sk_words = sk_iss.get("words") or []
+            if sk_words and any(sk_words[0] in (mp.get("words") or []) for mp in misplaced_issues):
+                continue
+            alignment_issues.append(sk_iss)
+    except Exception as sk_err:
+        log(f"[audio_quality] CTC skipped clause check failed: {sk_err}")
+
+    try:
+        for b_iss in detect_excessive_sentence_breath_pauses(text, detected_words, data_wave, sr_wave, speed=speed):
+            b_tr = b_iss.get("timeRange") or [0.0, 0.0]
+            b0, b1 = float(b_tr[0]), float(b_tr[1] if len(b_tr) > 1 else b_tr[0])
+            enclosed_by_stutter = any(
+                iss.get("code") == "SUSPECTED_STUTTER"
+                and iss.get("timeRange")
+                and float(iss["timeRange"][0]) >= b0 - 0.15
+                and float(iss["timeRange"][1]) <= b1 + 0.15
+                for iss in alignment_issues
+            )
+            if not enclosed_by_stutter:
+                alignment_issues.append(b_iss)
+    except Exception as b_err:
+        log(f"[audio_quality] CTC breath pause check failed: {b_err}")
+
+    t_pause_ms = round((time.perf_counter() - t_pause0) * 1000.0, 2)
+    active_ctc_id = ctc_aligner.MMS_FA_MODEL_ID
+    metrics["ctcAlignerUsed"] = True
+    metrics["ctcOnlyMode"] = True
+    metrics["secondaryWhisperCalls"] = 0
+    metrics["secondaryWhisperReasons"] = []
+    for iss in alignment_issues:
+        iss["asrModelId"] = active_ctc_id
+
+    _refine_and_sync_issue_timestamps(alignment_issues, data_wave, sr_wave)
+    alignment_issues = _deduplicate_quality_issues(alignment_issues)
+    alignment_issues.sort(key=lambda x: float((x.get("timeRange") or [0.0])[0]))
+    metrics["timingMs"] = {
+        "technicalMs": t_tech_ms,
+        "primaryAsrMs": 0.0,
+        "ctcMs": t_ctc_ms,
+        "envelopeMs": 0.0,
+        "alignmentMs": t_align_ms,
+        "stutterMs": t_stut_ms,
+        "phrasePauseMs": t_pause_ms,
+        "totalMs": round((time.perf_counter() - t_stage0) * 1000.0, 2),
+    }
+    return _finalize_quality_result(
+        alignment_issues,
+        detected_words,
+        metrics,
+        active_model_id=active_ctc_id,
+        dur=dur,
+        sample_rate=int(info.get("sampleRate", 0)),
+        checked_at=checked_at,
+        audio_path=audio_path,
+    )
+
+
 def validate_audio_quality(
     audio_path: str,
     text: str,
@@ -14746,6 +15365,25 @@ def validate_audio_quality(
             "audioPath": audio_path,
             "asrModelId": model_id or "large-v3-turbo",
         }
+
+    # Prefer Pure-CTC Post-QC (MMS-300M, 0% Whisper) whenever MMS-FA is available in models_dir
+    ctc_only_res = _validate_quality_ctc_only(
+        audio_path,
+        text,
+        eff_language=eff_language,
+        models_dir=models_dir,
+        speed=eff_speed,
+        dur=dur,
+        info=info,
+        cached_mono=cached_mono,
+        checked_at=checked_at,
+        t_stage0=t_stage0,
+        t_tech_ms=t_tech_ms,
+        pronunciation_mapping=pronunciation_mapping,
+        pronunciation_rules=pronunciation_rules,
+    )
+    if ctc_only_res is not None:
+        return ctc_only_res
 
     from .asr_engine import (
         resolve_whisper_model_dir,
@@ -14985,6 +15623,33 @@ def validate_audio_quality(
             cache_primary_asr_words(audio_path, active_model_id, lang_code, detected_words)
         t_primary_asr_ms = round((time.perf_counter() - t_stage0) * 1000.0 - t_tech_ms, 2)
 
+        # Multilingual MMS-300M CTC Forced Alignment (pure acoustic check + 20ms word anchoring)
+        ctc_issues: list[dict[str, Any]] = []
+        ctc_used = False
+        t_ctc_ms = 0.0
+        if data_wave is not None and sr_wave > 0 and text.strip():
+            try:
+                from . import ctc_aligner
+
+                if ctc_aligner.CtcAlignerManager.is_available(models_dir):
+                    ctc_res = ctc_aligner.align_and_analyze_chunk(
+                        data_wave,
+                        sr_wave,
+                        text,
+                        detected_words,
+                        language=eff_language,
+                        models_dir=models_dir,
+                        pronunciation_mapping=pronunciation_mapping,
+                    )
+                    if ctc_res is not None:
+                        ctc_used = True
+                        t_ctc_ms = float(ctc_res.get("timingMs") or 0.0)
+                        ctc_issues = list(ctc_res.get("issues") or [])
+                        if ctc_res.get("refinedWords"):
+                            detected_words = ctc_res["refinedWords"]
+            except Exception as ctc_err:
+                log(f"[audio_quality] CTC alignment check failed: {ctc_err}")
+
         # Shared envelope is only consumed by legacy boundary-pause checks (skipped when core_scope=True)
         shared_envelope = None
         t_env_ms = 0.0
@@ -15054,6 +15719,23 @@ def validate_audio_quality(
         # genuine intra-word breaks are verified separately in Step 4 via detect_broken_word_pauses.
         alignment_issues = _deduplicate_quality_issues(alignment_issues)
         alignment_issues = _reduce_to_core_defects(alignment_issues, detected_words)
+
+        if ctc_issues:
+            for ctc_iss in ctc_issues:
+                c_tr = ctc_iss.get("timeRange") or [0.0, 0.0]
+                c_t0 = float(c_tr[0])
+                c_t1 = float(c_tr[1] if len(c_tr) > 1 else c_tr[0])
+                overlaps_existing = any(
+                    iss.get("code") in ("SUSPECTED_STUTTER", "REPEATED_WORD", "ABNORMAL_PAUSE")
+                    and iss.get("timeRange")
+                    and (
+                        abs(c_t0 - float(iss["timeRange"][0])) <= 0.35
+                        or (min(c_t1, float(iss["timeRange"][1])) - max(c_t0, float(iss["timeRange"][0]))) >= 0.05
+                    )
+                    for iss in alignment_issues
+                )
+                if not overlaps_existing:
+                    alignment_issues.append(ctc_iss)
 
         # Step 4: Breaks inside word groups or single words that must be read seamlessly
         t_pause0 = time.perf_counter()
@@ -15165,10 +15847,22 @@ def validate_audio_quality(
                 breath_issues = detect_excessive_sentence_breath_pauses(
                     text, detected_words, data_wave, sr_wave, speed=speed
                 )
-                alignment_issues.extend(breath_issues)
+                for b_iss in breath_issues:
+                    b_tr = b_iss.get("timeRange") or [0.0, 0.0]
+                    b0, b1 = float(b_tr[0]), float(b_tr[1] if len(b_tr) > 1 else b_tr[0])
+                    enclosed_by_stutter = any(
+                        iss.get("code") == "SUSPECTED_STUTTER"
+                        and iss.get("timeRange")
+                        and float(iss["timeRange"][0]) >= b0 - 0.15
+                        and float(iss["timeRange"][1]) <= b1 + 0.15
+                        for iss in alignment_issues
+                    )
+                    if not enclosed_by_stutter:
+                        alignment_issues.append(b_iss)
             except Exception as breath_err:
                 log(f"[audio_quality] Sentence breath pause check failed: {breath_err}")
         t_pause_ms = round((time.perf_counter() - t_pause0) * 1000.0, 2)
+        metrics["ctcAlignerUsed"] = ctc_used
         metrics["secondaryWhisperCalls"] = max(
             0,
             (dynamic_core_budget - int(shared_slice_budget[0])) + (4 - int(broken_word_budget[0])),
@@ -15182,6 +15876,7 @@ def validate_audio_quality(
         metrics["timingMs"] = {
             "technicalMs": t_tech_ms,
             "primaryAsrMs": t_primary_asr_ms,
+            "ctcMs": t_ctc_ms,
             "envelopeMs": t_env_ms,
             "alignmentMs": t_align_ms,
             "stutterMs": t_stut_ms,
@@ -15189,73 +15884,16 @@ def validate_audio_quality(
             "totalMs": round((time.perf_counter() - t_stage0) * 1000.0, 2),
         }
 
-        error_issues = [i for i in alignment_issues if i.get("severity") == "error"]
-        warning_issues = [i for i in alignment_issues if i.get("severity") == "warning"]
-        unverified_issues = [i for i in alignment_issues if i.get("severity") == "unverified"]
-
-        exported_words = [
-            {
-                "word": str(w.get("word") or ""),
-                "startSec": round(float(w.get("startSec", 0.0)), 3),
-                "endSec": round(float(w.get("endSec", 0.0)), 3),
-                "probability": round(float(w.get("probability", 1.0)), 4),
-            }
-            for w in (detected_words or [])
-            if str(w.get("word") or "").strip()
-        ]
-
-        if error_issues:
-            return {
-                "status": "error",
-                "issues": alignment_issues,
-                "metrics": metrics,
-                "words": exported_words,
-                "summary": error_issues[0]["message"],
-                "durationSec": dur,
-                "sampleRate": info.get("sampleRate", 0),
-                "checkedAt": checked_at,
-                "audioPath": audio_path,
-                "asrModelId": active_model_id,
-            }
-        elif warning_issues:
-            return {
-                "status": "warning",
-                "issues": alignment_issues,
-                "metrics": metrics,
-                "words": exported_words,
-                "summary": warning_issues[0]["message"],
-                "durationSec": dur,
-                "sampleRate": info.get("sampleRate", 0),
-                "checkedAt": checked_at,
-                "audioPath": audio_path,
-                "asrModelId": active_model_id,
-            }
-        elif unverified_issues:
-            return {
-                "status": "unverified",
-                "issues": alignment_issues,
-                "metrics": metrics,
-                "words": exported_words,
-                "summary": unverified_issues[0]["message"],
-                "durationSec": dur,
-                "sampleRate": info.get("sampleRate", 0),
-                "checkedAt": checked_at,
-                "audioPath": audio_path,
-                "asrModelId": active_model_id,
-            }
-
-        return {
-            "status": "pass",
-            "issues": [],
-            "metrics": metrics,
-            "words": exported_words,
-            "summary": "Đạt",
-            "durationSec": dur,
-            "sampleRate": info.get("sampleRate", 0),
-            "checkedAt": checked_at,
-            "audioPath": audio_path,
-            "asrModelId": active_model_id,
-        }
+        return _finalize_quality_result(
+            alignment_issues,
+            detected_words,
+            metrics,
+            active_model_id=active_model_id,
+            dur=dur,
+            sample_rate=info.get("sampleRate", 0),
+            checked_at=checked_at,
+            audio_path=audio_path,
+        )
     except Exception as e:
         log(f"[audio_quality] Validation error on {audio_path}: {e}")
         # Failure in ASR check does NOT break or discard the audio

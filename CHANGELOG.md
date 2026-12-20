@@ -2,6 +2,22 @@
 
 All notable changes to **VoxLab** are documented in this file.
 
+## [1.1.0] — 2026-12-20
+
+### Added
+- **Hậu kiểm Pure-CTC & Căn phụ đề bằng mô hình `MMS-300M` (`mms-300m-1130-forced-aligner`, 0% Whisper)**:
+  - Hỗ trợ 1.130+ ngôn ngữ với `num2words` & `uroman`, phát hiện trực tiếp rớt âm cuối (`-s`, `-ed`), thiếu/lặp/méo từ và vấp đầu câu mà không bị Whisper tự sửa từ lỗi.
+  - Căn timestamp phụ đề trực tiếp từ kịch bản gốc chuẩn sát âm vị, tự động chuẩn hóa gạch nối chữ viết tắt (`F-S-D` → `FSD`, `A-I` → `AI`, `N-H-T-S-A` → `NHTSA`...) khi xuất SRT.
+- **Đăng ký & tự động nhắc tải mô hình CTC cho máy nâng cấp từ bản cũ**:
+  - Thêm `MMS-300M CTC Forced Aligner` (~1.2 GB, chỉ tải `model.safetensors`, bỏ qua file `pytorch_model.bin` trùng lặp) vào danh mục mô hình (`Cài đặt → Mô hình AI`) cùng hộp thoại nhắc tải 1 chạm khi khởi động trên máy chưa cài.
+  - Tự động bổ sung `uroman` & `num2words` cho runtime `core` khi cài mô hình CTC trên các bản cài cũ.
+
+### Fixed & Improved
+- **Tối ưu ngưỡng Hậu kiểm Pure-CTC & giảm bỏ sót lỗi**:
+  - Phát hiện thêm tiếng pop/click lớn đầu câu (`t0 >= 0.42s, pre_pk >= 0.50, sil >= 0.14s`) và vấp muộn đầu câu (`t0 >= 0.50s, pre_pk >= 0.20`).
+  - Hạ trần khoảng lặng không dấu câu (`pair_threshold`) ở nhánh ranh giới cụm chung từ `0.74s` xuống `0.56s`.
+  - Bổ sung **Rule 6b (`ctc_currency_repeat`)** bắt lặp đơn vị tiền tệ cạnh số (`$8,000 dollars and dollars`) và mở rộng bắt đọc méo ở từ bậc số (`million`, `billion`, `trillion`, `thousand`, `hundred`).
+
 ## [1.0.10] — 2026-12-14
 
 ### Fixed & Improved

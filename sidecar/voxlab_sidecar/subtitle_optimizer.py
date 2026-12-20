@@ -744,18 +744,55 @@ def build_word_sequence(segments: Sequence[Any]) -> List[Dict[str, Any]]:
     return result
 
 
+_HYPHENATED_INITIALISM_RE = re.compile(
+    r"^(?P<lead>[\"'(\[\{«„“]*)"
+    r"(?P<letters>(?:[A-Z]-){1,}[A-Z])"
+    r"(?P<ver>-\d+)?"
+    r"(?P<compound>-[a-z][a-z\-]*)?"
+    r"(?P<suffix>(?:['’]s|s)?)"
+    r"(?P<trail>[\"'.,;:!?…)\]\}>»”]*)$"
+)
+
+
+def _normalize_hyphenated_initialism_token(raw_t: str) -> str:
+    """Collapse TTS-spelled uppercase initialisms for subtitle display
+    (e.g. 'F-S-D' -> 'FSD', 'N-H-T-S-A,' -> 'NHTSA,', 'A-I-5' -> 'AI5', 'E-Vs' -> 'EVs')
+    while preserving real English hyphenated words ('sharp-eyed', 'real-world', 'T-shirt', 'F-150').
+    """
+    m = _HYPHENATED_INITIALISM_RE.match(str(raw_t or ""))
+    if not m:
+        return raw_t
+    letters = m.group("letters")
+    ver = m.group("ver") or ""
+    compound = m.group("compound") or ""
+    suffix = m.group("suffix") or ""
+    if ver and compound:
+        return raw_t
+    if letters == "A-B" and not ver and not compound:
+        return raw_t
+    collapsed = letters.replace("-", "")
+    ver_clean = ver[1:] if ver else ""
+    return f"{m.group('lead')}{collapsed}{ver_clean}{compound}{suffix}{m.group('trail')}"
+
+
 def _collapse_spaced_acronyms_and_compounds(words: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Canonicalize spaced TTS acronyms ('A' + 'I' -> 'AI', 'A' + 'I' + 'five' -> 'AI5')
+    """Canonicalize spaced TTS acronyms ('A' + 'I' -> 'AI', 'A' + 'I' + 'five' -> 'AI5'),
+    hyphenated initialisms ('F-S-D' -> 'FSD', 'N-H-T-S-A' -> 'NHTSA'),
     and hyphenated numeric idioms ('24-7' -> '24/7') while preserving word timings."""
     if not words:
         return words
 
-    # First normalize standalone token forms like "24-7." -> "24/7."
+    # First normalize standalone token forms like "24-7." -> "24/7." and "F-S-D" -> "FSD"
     for w in words:
         raw_t = w["text"]
         if re.match(r"^24-7(?=[,.;:!?…]*$)", raw_t):
             w["text"] = re.sub(r"^24-7", "24/7", raw_t, count=1)
             w["display_text"] = w["text"]
+            raw_t = w["text"]
+        norm_init = _normalize_hyphenated_initialism_token(raw_t)
+        if norm_init != raw_t:
+            w["text"] = norm_init
+            w["display_text"] = norm_init
 
     pronoun_i_verbs = (
         AUXILIARIES
@@ -3699,6 +3736,8 @@ def optimize_subtitles_v2(
     subtitle_sync_offset_ms: float = 0.0,
     debug_validation_report: Optional[Dict[str, Any]] = None,
     audio_duration_sec: Optional[float] = None,
+    models_dir: Optional[str] = None,
+    skip_reanchor: bool = False,
 ) -> List[Dict[str, Any]]:
     profile = get_profile(video_format, max_lines)
     words = build_word_sequence(segments)
@@ -3721,7 +3760,24 @@ def optimize_subtitles_v2(
         words = recover_orthography_from_script(words, script_text, language=language)
 
     if wav_path is not None:
-        words = _reanchor_words_with_waveform(words, Path(wav_path), script_text=script_text)
+        if skip_reanchor:
+            pass
+        else:
+            ctc_anchored = False
+            try:
+                from . import ctc_aligner
+
+                if ctc_aligner.CtcAlignerManager.is_available(models_dir):
+                    words, ctc_anchored = ctc_aligner.reanchor_subtitle_words(
+                        words,
+                        Path(wav_path),
+                        language=language,
+                        models_dir=models_dir,
+                    )
+            except Exception as err:
+                logger.warning(f"CTC subtitle word re-anchoring skipped: {err}")
+            if not ctc_anchored:
+                words = _reanchor_words_with_waveform(words, Path(wav_path), script_text=script_text)
 
     detect_section_header_boundaries(words)
     cue_protected, line_protected = build_protected_boundary_map(words)
@@ -3940,77 +3996,101 @@ def generate_srt_from_master_audio(
     whisper_lang = None if not resolved_lang or resolved_lang == "auto" else resolved_lang
     canonical_model = canonicalize_whisper_model_id(model_id)
     wav_hash = _compute_audio_hash(audio_path)
-    cache_key = f"{wav_hash}_{canonical_model}_{whisper_lang or 'auto'}_{safe_speed:.2f}"
 
-    cached = _MASTER_ASR_CACHE.get(cache_key)
-    if cached is not None:
-        segments = cached["segments"]
-        detected_lang = cached["language"]
-        duration_sec = cached["durationSec"]
-        used_model_id = cached["modelId"]
-    else:
-        mgr = AsrLifecycleManager.get_instance()
-        model = mgr.get_or_load(model_dir_or_id=model_id, models_dir=models_dir, ctx=ctx)
-        used_model_id = mgr.current_model_id or canonical_model
-        if ctx:
-            ctx.progress(15.0, f"transcribing_master_{used_model_id}")
-
-        transcribe_path, temp_slow_wav = _prepare_slowed_audio_if_needed(audio_path, safe_speed)
-        scale_factor = safe_speed if temp_slow_wav is not None else 1.0
-
+    # Pure-CTC Script-to-Master Alignment (0% Whisper) when script_text + MMS-FA are available
+    used_ctc_script_path = False
+    if script_text and script_text.strip():
         try:
-            segments_iter, info = transcribe_with_optional_batching(
-                model,
-                transcribe_path,
-                device=mgr.current_device,
-                language=whisper_lang,
-                word_timestamps=True,
-                beam_size=5,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 150},
-                condition_on_previous_text=False,
-            )
-            raw_info_dur = float(info.duration or 0.0) * scale_factor
-            probed_dur = _audio_duration_from_wav(Path(audio_path))
-            duration_sec = probed_dur if probed_dur > 0.0 else raw_info_dur
-            detected_lang = info.language or (whisper_lang or "en")
-            segments = []
-            for seg in segments_iter:
-                if ctx:
-                    ctx.check_cancelled()
-                words_list = [
-                    {
-                        "startSec": round(float(w.start) * scale_factor, 3),
-                        "endSec": round(float(w.end) * scale_factor, 3),
-                        "word": w.word,
-                        "probability": round(float(w.probability), 4),
-                    }
-                    for w in (seg.words or [])
-                ]
-                seg_start = round(float(seg.start) * scale_factor, 3)
-                seg_end = round(float(seg.end) * scale_factor, 3)
-                segments.append({
-                    "id": len(segments) + 1,
-                    "startSec": seg_start,
-                    "endSec": seg_end,
-                    "text": seg.text.strip(),
-                    "words": words_list,
-                })
-                if ctx and duration_sec > 0:
-                    ctx.progress(min(80.0, 15.0 + (seg_end / duration_sec) * 65.0), "transcribing_master")
-        finally:
-            if temp_slow_wav and os.path.isfile(temp_slow_wav):
-                try:
-                    os.remove(temp_slow_wav)
-                except Exception:
-                    pass
+            from . import ctc_aligner
 
-        _MASTER_ASR_CACHE[cache_key] = {
-            "segments": segments,
-            "language": detected_lang,
-            "durationSec": duration_sec,
-            "modelId": used_model_id,
-        }
+            if ctc_aligner.CtcAlignerManager.is_available(models_dir):
+                if ctx:
+                    ctx.progress(15.0, "aligning_master_script_ctc")
+                ctc_out = ctc_aligner.align_script_to_audio_segments(
+                    audio_path,
+                    script_text,
+                    language=whisper_lang or "en",
+                    models_dir=models_dir,
+                )
+                if ctc_out is not None:
+                    segments, duration_sec = ctc_out
+                    detected_lang = whisper_lang or "en"
+                    used_model_id = ctc_aligner.MMS_FA_MODEL_ID
+                    used_ctc_script_path = True
+        except Exception as ctc_sub_err:
+            logger.warning(f"CTC script alignment fallback to Whisper: {ctc_sub_err}")
+
+    if not used_ctc_script_path:
+        cache_key = f"{wav_hash}_{canonical_model}_{whisper_lang or 'auto'}_{safe_speed:.2f}"
+        cached = _MASTER_ASR_CACHE.get(cache_key)
+        if cached is not None:
+            segments = cached["segments"]
+            detected_lang = cached["language"]
+            duration_sec = cached["durationSec"]
+            used_model_id = cached["modelId"]
+        else:
+            mgr = AsrLifecycleManager.get_instance()
+            model = mgr.get_or_load(model_dir_or_id=model_id, models_dir=models_dir, ctx=ctx)
+            used_model_id = mgr.current_model_id or canonical_model
+            if ctx:
+                ctx.progress(15.0, f"transcribing_master_{used_model_id}")
+
+            transcribe_path, temp_slow_wav = _prepare_slowed_audio_if_needed(audio_path, safe_speed)
+            scale_factor = safe_speed if temp_slow_wav is not None else 1.0
+
+            try:
+                segments_iter, info = transcribe_with_optional_batching(
+                    model,
+                    transcribe_path,
+                    device=mgr.current_device,
+                    language=whisper_lang,
+                    word_timestamps=True,
+                    beam_size=5,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 150},
+                    condition_on_previous_text=False,
+                )
+                raw_info_dur = float(info.duration or 0.0) * scale_factor
+                probed_dur = _audio_duration_from_wav(Path(audio_path))
+                duration_sec = probed_dur if probed_dur > 0.0 else raw_info_dur
+                detected_lang = info.language or (whisper_lang or "en")
+                segments = []
+                for seg in segments_iter:
+                    if ctx:
+                        ctx.check_cancelled()
+                    words_list = [
+                        {
+                            "startSec": round(float(w.start) * scale_factor, 3),
+                            "endSec": round(float(w.end) * scale_factor, 3),
+                            "word": w.word,
+                            "probability": round(float(w.probability), 4),
+                        }
+                        for w in (seg.words or [])
+                    ]
+                    seg_start = round(float(seg.start) * scale_factor, 3)
+                    seg_end = round(float(seg.end) * scale_factor, 3)
+                    segments.append({
+                        "id": len(segments) + 1,
+                        "startSec": seg_start,
+                        "endSec": seg_end,
+                        "text": seg.text.strip(),
+                        "words": words_list,
+                    })
+                    if ctx and duration_sec > 0:
+                        ctx.progress(min(80.0, 15.0 + (seg_end / duration_sec) * 65.0), "transcribing_master")
+            finally:
+                if temp_slow_wav and os.path.isfile(temp_slow_wav):
+                    try:
+                        os.remove(temp_slow_wav)
+                    except Exception:
+                        pass
+
+            _MASTER_ASR_CACHE[cache_key] = {
+                "segments": segments,
+                "language": detected_lang,
+                "durationSec": duration_sec,
+                "modelId": used_model_id,
+            }
 
     if ctx:
         ctx.progress(85.0, "optimizing_youtube_subtitles")
@@ -4026,6 +4106,8 @@ def generate_srt_from_master_audio(
         chunk_count=chunk_count,
         debug_validation_report=validation_report,
         audio_duration_sec=duration_sec,
+        models_dir=models_dir,
+        skip_reanchor=used_ctc_script_path,
     )
     srt_content = export_cues_to_srt(cues)
 

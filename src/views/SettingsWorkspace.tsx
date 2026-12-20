@@ -1103,7 +1103,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   const [isLicenseModalOpen, setIsLicenseModalOpen] = useState(false);
   const [isVerifyingLicense, setIsVerifyingLicense] = useState(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
-  const [currentAppVersion, setCurrentAppVersion] = useState("1.0.10");
+  const [currentAppVersion, setCurrentAppVersion] = useState("1.1.0");
   const [licenseToast, setLicenseToast] = useState<{
     type: "success" | "error";
     message: string;
@@ -1940,7 +1940,11 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                                   <span>{m.displayName.replace(/\s*\(faster-whisper\)/i, "")}</span>
                                 </td>
                                 <td className="p-2.5 text-textMuted">
-                                  {m.kind === "tts" ? "TTS / Voice Clone" : "Bóc băng & Hậu kiểm (ASR)"}
+                                  {m.kind === "tts"
+                                    ? "TTS / Voice Clone"
+                                    : m.kind === "aligner"
+                                    ? "Hậu kiểm & Căn phụ đề (CTC)"
+                                    : "Bóc băng & Hậu kiểm (ASR)"}
                                 </td>
                                 <td className="p-2.5 font-mono text-textMuted whitespace-nowrap">
                                   {m.sizeOnDiskMb > 0

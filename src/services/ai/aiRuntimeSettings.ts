@@ -137,9 +137,11 @@ export async function syncAsrModelToAiRuntime(whisperModel: string): Promise<voi
   }
 }
 
+export const MMS_CTC_MODEL_ID = "mms-300m-1130-forced-aligner";
+
 export interface ModelStatus {
   id: string;
-  kind: "asr" | "tts";
+  kind: "asr" | "tts" | "aligner";
   engine: string;
   runtime: string;
   displayName: string;

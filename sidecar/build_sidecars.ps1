@@ -49,6 +49,7 @@ $MandatoryProtectedModules = @(
     "number_normalizer.py",
     "subtitle_optimizer.py",
     "audio_quality.py",
+    "ctc_aligner.py",
     "tts\__init__.py",
     "tts\base.py",
     "tts\service.py",
@@ -59,11 +60,14 @@ $MandatoryProtectedModules = @(
 )
 
 $VaultedLargeModules = @(
+    "__main__.py",
+    "tts\service.py",
     "audio_ops.py",
     "pronunciation.py",
     "number_normalizer.py",
     "subtitle_optimizer.py",
-    "audio_quality.py"
+    "audio_quality.py",
+    "ctc_aligner.py"
 )
 
 function Invoke-StageVaultSeal([string]$PythonExe, [string]$SourcePkgDir, [string]$StageDir, [string]$VaultOutDir, [string[]]$RelFiles) {
@@ -414,6 +418,7 @@ foreach ($rt in $Runtimes) {
         "    import voxlab_sidecar.number_normalizer"
         "    import voxlab_sidecar.subtitle_optimizer"
         "    import voxlab_sidecar.audio_quality"
+        "    import voxlab_sidecar.ctc_aligner"
         "    import voxlab_sidecar.tts"
         "    import voxlab_sidecar.tts.base"
         "    import voxlab_sidecar.tts.service"
@@ -495,6 +500,8 @@ foreach ($rt in $Runtimes) {
             "--exclude-module", "ctranslate2",
             "--exclude-module", "faster_whisper",
             "--exclude-module", "transformers",
+            "--exclude-module", "uroman",
+            "--exclude-module", "num2words",
             "--exclude-module", "diffusers",
             "--exclude-module", "accelerate",
             "--exclude-module", "omnivoice",
