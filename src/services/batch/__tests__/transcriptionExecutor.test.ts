@@ -82,10 +82,10 @@ describe("ASR Transcription Step Executor (TASK-08 / AC-09, AC-10, AC-20)", () =
     assert.ok(srtContent.includes("00:00:00,400 --> 00:00:02,100"));
     assert.ok(srtContent.includes("Xin chào"));
 
-    const t = backend.calls.find((c) => c.method === "asr.transcribe");
+    const t = backend.calls.find((c) => c.method === "subtitle.generate_srt");
     assert.equal(t?.params.audioPath, "D:/Videos/interview.mp4");
-    assert.equal(t?.params.wordTimestamps, true);
-    assert.deepEqual(backend.methods(), ["asr.load", "asr.transcribe", "subtitle.optimize"]);
+    assert.equal(t?.params.modelId, "large-v3-turbo");
+    assert.equal(t?.params.scriptText, undefined);
   });
 
   it("fails explicitly when the local AI runtime is unavailable (no fixed segments)", async () => {
@@ -102,7 +102,7 @@ describe("ASR Transcription Step Executor (TASK-08 / AC-09, AC-10, AC-20)", () =
   });
 
   it("maps a sidecar CANCELLED error to a cancelled step", async () => {
-    const { ai } = makeTestAi({ failOn: { method: "asr.transcribe", code: "CANCELLED" } });
+    const { ai } = makeTestAi({ failOn: { method: "subtitle.generate_srt", code: "CANCELLED" } });
     const result = await TranscriptionExecutor.execute(baseMediaJob, { ai });
     assert.equal(result.status, "cancelled");
   });

@@ -678,7 +678,7 @@ class AudioQualityTest(unittest.TestCase):
             with patch("voxlab_sidecar.asr_engine.find_whisper_model_dir", return_value="/mock/dir"):
                 res = audio_quality.validate_audio_quality(valid_path, text="This is a test of empty recognition data")
                 self.assertEqual(res["status"], "unverified")
-                self.assertIn("không nhận dạng được từ nào", res["summary"])
+                self.assertIn("CTC", res["summary"])
 
     def test_low_coverage_returns_unverified(self):
         """When ASR coverage is < 20% on sentences with >= 6 words, status must be unverified."""
@@ -707,7 +707,7 @@ class AudioQualityTest(unittest.TestCase):
                 text = "This is a full sentence with ten words in total here"
                 res = audio_quality.validate_audio_quality(valid_path, text=text)
                 self.assertEqual(res["status"], "unverified")
-                self.assertIn("độ phủ nhận dạng", res["summary"])
+                self.assertIn("CTC", res["summary"])
 
     def test_speed_scaled_abnormal_pause(self):
         """Pause threshold scales inversely with playback speed."""

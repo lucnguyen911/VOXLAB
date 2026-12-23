@@ -13,7 +13,7 @@ import {
   resolveLocalEngine,
 } from "./ttsEngines";
 import { getEngineAdvancedSettings } from "./ttsAdvancedSettings";
-import { normalizeWhisperModelId, toWhisperFolderId } from "./aiRuntimeSettings";
+import { MMS_CTC_MODEL_ID, normalizeWhisperModelId, toWhisperFolderId } from "./aiRuntimeSettings";
 import {
   getEffectiveRules,
   PronunciationMappingEntry,
@@ -541,10 +541,10 @@ export class LocalAiServices {
 
   async transcribe(audioPath: string, language: string | "auto", wordTimestamps: boolean,
                    onProgress?: (pct: number, stage: string) => void,
-                   asrModelId?: string): Promise<TranscribeResult> {
+                   _asrModelId?: string): Promise<TranscribeResult> {
     await this.releaseExternalTtsIfNeeded(onProgress);
     const s = this.settings();
-    const rawModel = asrModelId || s.asrModelId || "large-v3-turbo";
+    const rawModel = "large-v3-turbo";
     const canonicalModelId = normalizeWhisperModelId(rawModel);
     const folderName = toWhisperFolderId(rawModel);
     const modelDir = joinPath(s.modelsDir, folderName);
@@ -609,9 +609,7 @@ export class LocalAiServices {
   ): Promise<EnforcePunctuationPausesResult> {
     const run = async (): Promise<EnforcePunctuationPausesResult> => {
       const s = this.settings();
-      const effectiveModel = normalizeWhisperModelId(
-        params.asrModelId || s.asrModelId || "large-v3-turbo"
-      );
+      const effectiveModel = MMS_CTC_MODEL_ID;
       return this.call<EnforcePunctuationPausesResult>(
         "core",
         "audio.enforce_punctuation_pauses",
@@ -654,9 +652,7 @@ export class LocalAiServices {
   ): Promise<ShapeAndValidateResult> {
     const run = async (): Promise<ShapeAndValidateResult> => {
       const s = this.settings();
-      const effectiveModel = normalizeWhisperModelId(
-        params.asrModelId || s.asrModelId || "large-v3-turbo"
-      );
+      const effectiveModel = MMS_CTC_MODEL_ID;
       const effRules = params.pronunciationRules ?? getEffectiveRules(params.projectId);
       return this.call<ShapeAndValidateResult>(
         "core",
@@ -690,16 +686,14 @@ export class LocalAiServices {
     text: string,
     language?: string,
     speed?: number,
-    asrModelId?: string,
+    _asrModelId?: string,
     onProgress?: (pct: number, stage: string) => void,
     pronunciationRules?: PronunciationRule[],
     pronunciationMapping?: PronunciationMappingEntry[],
     projectId?: string
   ): Promise<AudioQualityValidationResult> {
     const s = this.settings();
-    const effectiveModel = normalizeWhisperModelId(
-      asrModelId || s.asrModelId || "large-v3-turbo"
-    );
+    const effectiveModel = MMS_CTC_MODEL_ID;
     const effRules = pronunciationRules ?? getEffectiveRules(projectId);
     return this.call<AudioQualityValidationResult>(
       "core",
@@ -747,9 +741,7 @@ export class LocalAiServices {
     if (!params.scriptText?.trim()) {
       await this.releaseExternalTtsIfNeeded(onProgress);
     }
-    const effectiveModel = normalizeWhisperModelId(
-      params.asrModelId || s.asrModelId || "large-v3-turbo"
-    );
+    const effectiveModel = params.scriptText?.trim() ? MMS_CTC_MODEL_ID : "large-v3-turbo";
     return this.call<MasterSubtitleResult>(
       "core",
       "subtitle.generate_srt",

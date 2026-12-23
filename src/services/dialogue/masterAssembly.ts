@@ -6,6 +6,8 @@ import {
 
 export interface DialogueTimelineEntry {
   segmentId: string;
+  qualityReview?: DialogueSegment["qualityReview"];
+  audioFilePath?: string;
   index: number;
   characterName: string;
   characterId: string;
@@ -226,6 +228,8 @@ export function calculateDialogueTimeline(
 
     timeline.push({
       segmentId: seg.id,
+      qualityReview: seg.qualityReview,
+      audioFilePath: seg.audioFilePath,
       index: i + 1,
       characterName: seg.characterName,
       characterId: seg.characterId,

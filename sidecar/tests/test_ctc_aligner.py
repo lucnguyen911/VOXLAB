@@ -1315,10 +1315,11 @@ class TestCtcAlignerIntegration(unittest.TestCase):
             {"word": "to", "startSec": 0.92, "endSec": 1.12, "probability": 0.99, "tokenSource": "ctc_aligner"},
             {"word": "clinic", "startSec": 1.14, "endSec": 1.50, "probability": 0.99, "tokenSource": "ctc_aligner"},
         ]
-        self.assertEqual(
-            [i for i in audio_quality.detect_phrase_internal_pauses("round trip to clinic.", asr_tt, y_tt, sr) if i.get("code") == "ABNORMAL_PAUSE"],
-            [],
-        )
+        # The 400 ms preposition threshold catches this 420 ms gap.
+        self.assertTrue(any(
+            issue["code"] == "ABNORMAL_PAUSE"
+            for issue in audio_quality.detect_phrase_internal_pauses("round trip to clinic.", asr_tt, y_tt, sr)
+        ))
 
         y_se = _mk_pause_wave(0.20, 0.60, 1.02, 1.32)
         asr_se = [
@@ -2548,6 +2549,99 @@ class TestCtcAlignerIntegration(unittest.TestCase):
         )
         r_wr = ctc_aligner.validate_chunk_ctc_only(m_wr, sr, t_wr, language="en", precomputed=p_wr)
         self.assertEqual([i for i in (r_wr or {}).get("issues", []) if "wrists" in i.get("words", [])], [])
+
+    def test_sibilant_onset_stutter_across_comma(self):
+        sr = 24000
+        rng = np.random.default_rng(7)
+        mono = np.zeros(int(1.6 * sr), dtype=np.float32)
+
+        def _fill_voiced(t0, t1, amp=0.14):
+            i0, i1 = int(t0 * sr), int(t1 * sr)
+            tt = np.arange(i1 - i0, dtype=np.float32) / sr
+            mono[i0:i1] = amp * np.sin(2.0 * np.pi * 180.0 * tt)
+
+        def _fill_sibilant(t0, t1, amp=0.045):
+            i0, i1 = int(t0 * sr), int(t1 * sr)
+            noise = rng.standard_normal(i1 - i0).astype(np.float32)
+            # Simple high-pass emphasis so ZCR & HF ratio match 'sh-'
+            hp = np.diff(noise, prepend=noise[0])
+            mono[i0:i1] = amp * (hp / (np.std(hp) + 1e-6))
+
+        _fill_voiced(0.10, 0.42)       # "stamp"
+        _fill_sibilant(0.50, 0.60)     # detached 100ms "sh-" stutter burst
+        _fill_sibilant(0.73, 0.82)     # real "sh-" onset of "ship"
+        _fill_voiced(0.82, 1.02)       # "-ip"
+
+        frame_sec = 0.02
+        n_f = int(1.6 / frame_sec) + 2
+        vocab = {ch: i + 1 for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz'")}
+        blank_id = 0
+        id_to_char = {v: k for k, v in vocab.items()}
+        import torch
+        log_probs = torch.full((n_f, len(vocab) + 1), -8.0, dtype=torch.float32)
+        log_probs[:, blank_id] = -0.01
+
+        span_by_idx = {
+            0: ctc_aligner.CtcCharSpan(
+                word_idx=0,
+                raw_word="stamp,",
+                chars=["s", "t", "a", "m", "p"],
+                start_sec=0.10,
+                end_sec=0.42,
+                mean_prob=0.99,
+                last_char_prob=0.99,
+                char_probs=[0.99] * 5,
+                max_gap_sec=0.0,
+                gap_start_sec=0.0,
+                gap_end_sec=0.0,
+                gap_left_chars="",
+                gap_right_chars="",
+                right_tail_start_sec=0.0,
+                right_tail_end_sec=0.0,
+                left_body_end_sec=0.42,
+            ),
+            1: ctc_aligner.CtcCharSpan(
+                word_idx=1,
+                raw_word="ship",
+                chars=["s", "h", "i", "p"],
+                start_sec=0.76,
+                end_sec=1.02,
+                mean_prob=0.96,
+                last_char_prob=0.99,
+                char_probs=[0.99, 0.90, 0.99, 0.99],
+                max_gap_sec=0.0,
+                gap_start_sec=0.0,
+                gap_end_sec=0.0,
+                gap_left_chars="",
+                gap_right_chars="",
+                right_tail_start_sec=0.0,
+                right_tail_end_sec=0.0,
+                left_body_end_sec=1.02,
+            ),
+        }
+        words = [
+            {"word": "stamp,", "startSec": 0.10, "endSec": 0.42, "probability": 0.99, "tokenSource": "ctc_aligner"},
+            {"word": " ship", "startSec": 0.76, "endSec": 1.02, "probability": 0.96, "tokenSource": "ctc_aligner"},
+        ]
+        pre = {
+            "span_by_idx": span_by_idx,
+            "prepared_metas": [{"is_numeric": False, "hyphen_non_range": None}] * 2,
+            "src_words": ["stamp,", "ship"],
+            "delims": ["", ", ", ""],
+            "split_body_end_by_src": {},
+            "words": words,
+            "log_probs": log_probs,
+            "frame_sec": frame_sec,
+            "vocab": vocab,
+            "id_to_char": id_to_char,
+            "blank_id": blank_id,
+            "env": ctc_aligner._compute_wave_envelope_10ms(mono, sr),
+        }
+        res = ctc_aligner.validate_chunk_ctc_only(mono, sr, "stamp, ship", language="en", precomputed=pre)
+        hits = [i for i in (res or {}).get("issues", []) if "ctc_sibilant_onset_stutter" in i.get("evidence", "")]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["code"], "SUSPECTED_STUTTER")
+        self.assertEqual(hits[0]["words"], ["ship"])
 
 
 if __name__ == "__main__":

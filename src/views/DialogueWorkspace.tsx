@@ -1,3 +1,4 @@
+import { MMS_CTC_MODEL_ID } from "../services/ai/aiRuntimeSettings";
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   ArrowRight,
@@ -231,24 +232,12 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
 
   // ASR Quality Check state
   const inFlightValidationsRef = useRef<Set<string>>(new Set());
-  const [currentAsrModel, setCurrentAsrModel] = useState<string>(() => loadSubtitleSettings().whisperModel);
+  const currentAsrModel = MMS_CTC_MODEL_ID;
   const [asrReadinessPrompt, setAsrReadinessPrompt] = useState<AsrReadinessResult | null>(null);
   const [isAsrPromptOpen, setIsAsrPromptOpen] = useState(false);
   const [pendingGenerationAction, setPendingGenerationAction] = useState<(() => void) | null>(null);
   const [isAsrReady, setIsAsrReady] = useState(true);
 
-  useEffect(() => {
-    const handleAsrChange = (e: Event) => {
-      const custom = e as CustomEvent<string>;
-      const model = custom.detail || loadSubtitleSettings().whisperModel;
-      setCurrentAsrModel(model);
-      inFlightValidationsRef.current.clear();
-    };
-    if (typeof window !== "undefined") {
-      window.addEventListener("voxlab_asr_model_changed", handleAsrChange);
-      return () => window.removeEventListener("voxlab_asr_model_changed", handleAsrChange);
-    }
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -266,7 +255,6 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
 
   const handleSwitchModelAndProceed = async (newModelId: string) => {
     await applyAsrModelSwitch(newModelId);
-    setCurrentAsrModel(newModelId);
     setIsAsrReady(true);
     setIsAsrPromptOpen(false);
     setAsrReadinessPrompt(null);
@@ -1206,7 +1194,7 @@ export const DialogueWorkspace: React.FC<DialogueWorkspaceProps> = ({
             ...seg,
             qualityReview: {
               status: "checking",
-              summary: "Đang hậu kiểm Whisper...",
+              summary: "Đang hậu kiểm CTC...",
               issues: [],
               checkedAt: Date.now(),
               audioPath: seg.audioFilePath,

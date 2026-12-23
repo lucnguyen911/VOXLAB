@@ -1,3 +1,4 @@
+import { MMS_CTC_MODEL_ID } from "../services/ai/aiRuntimeSettings";
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   Languages,
@@ -415,9 +416,7 @@ export const DubbingWorkspace: React.FC<DubbingWorkspaceProps> = ({
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   // Unified ASR Model from Subtitle Settings for Post-Synthesis Quality Check
-  const [currentAsrModel, setCurrentAsrModel] = useState<string>(() => {
-    return loadSubtitleSettings().whisperModel;
-  });
+  const currentAsrModel = MMS_CTC_MODEL_ID;
   const [isAsrReady, setIsAsrReady] = useState<boolean>(true);
   const [asrReadinessResult, setAsrReadinessResult] = useState<AsrReadinessResult | null>(null);
   const [isCheckingAsrReadiness, setIsCheckingAsrReadiness] = useState<boolean>(false);
@@ -425,18 +424,6 @@ export const DubbingWorkspace: React.FC<DubbingWorkspaceProps> = ({
   const inFlightValidationsRef = useRef<Set<string>>(new Set());
   const isBatchCancelledByUserRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    const syncAsrModel = () => {
-      const m = loadSubtitleSettings().whisperModel;
-      setCurrentAsrModel((prev) => (prev !== m ? m : prev));
-    };
-    window.addEventListener("focus", syncAsrModel);
-    window.addEventListener("storage", syncAsrModel);
-    return () => {
-      window.removeEventListener("focus", syncAsrModel);
-      window.removeEventListener("storage", syncAsrModel);
-    };
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -3200,7 +3187,6 @@ export const DubbingWorkspace: React.FC<DubbingWorkspaceProps> = ({
         }}
         onSwitchModelAndProceed={(newModelId: string) => {
           applyAsrModelSwitch(newModelId);
-          setCurrentAsrModel(newModelId);
           setIsAsrReady(true);
           setAsrReadinessResult(null);
           const action = pendingGenerationActionRef.current;

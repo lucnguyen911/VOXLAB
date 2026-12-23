@@ -3994,33 +3994,24 @@ def generate_srt_from_master_audio(
     safe_speed = float(speech_speed) if speech_speed and 0.4 <= float(speech_speed) <= 2.0 else 1.0
     resolved_lang = resolve_script_language(script_text or "", language)
     whisper_lang = None if not resolved_lang or resolved_lang == "auto" else resolved_lang
-    canonical_model = canonicalize_whisper_model_id(model_id)
-    wav_hash = _compute_audio_hash(audio_path)
+    used_ctc_script_path = bool(script_text and script_text.strip())
+    if used_ctc_script_path:
+        from . import ctc_aligner
 
-    # Pure-CTC Script-to-Master Alignment (0% Whisper) when script_text + MMS-FA are available
-    used_ctc_script_path = False
-    if script_text and script_text.strip():
-        try:
-            from . import ctc_aligner
-
-            if ctc_aligner.CtcAlignerManager.is_available(models_dir):
-                if ctx:
-                    ctx.progress(15.0, "aligning_master_script_ctc")
-                ctc_out = ctc_aligner.align_script_to_audio_segments(
-                    audio_path,
-                    script_text,
-                    language=whisper_lang or "en",
-                    models_dir=models_dir,
-                )
-                if ctc_out is not None:
-                    segments, duration_sec = ctc_out
-                    detected_lang = whisper_lang or "en"
-                    used_model_id = ctc_aligner.MMS_FA_MODEL_ID
-                    used_ctc_script_path = True
-        except Exception as ctc_sub_err:
-            logger.warning(f"CTC script alignment fallback to Whisper: {ctc_sub_err}")
-
-    if not used_ctc_script_path:
+        if ctx:
+            ctx.progress(15.0, "aligning_master_script_ctc")
+        aligned = ctc_aligner.align_script_to_audio_segments(
+            audio_path, script_text, language=whisper_lang or "en", models_dir=models_dir
+        )
+        if not aligned or not aligned[0]:
+            raise SubtitleOptimizationError("CTC could not align the supplied script to the audio.")
+        segments, duration_sec = aligned
+        detected_lang = whisper_lang or "en"
+        used_model_id = ctc_aligner.MMS_FA_MODEL_ID
+    else:
+        model_id = "large-v3-turbo"
+        canonical_model = canonicalize_whisper_model_id(model_id)
+        wav_hash = _compute_audio_hash(audio_path)
         cache_key = f"{wav_hash}_{canonical_model}_{whisper_lang or 'auto'}_{safe_speed:.2f}"
         cached = _MASTER_ASR_CACHE.get(cache_key)
         if cached is not None:

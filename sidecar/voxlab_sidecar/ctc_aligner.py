@@ -2195,6 +2195,95 @@ def validate_chunk_ctc_only(
                             "ctcDetected": True,
                             "evidence": f"ctc_intrusive_word greedy='{g_mid_t}' p={gp_mid_t:.2f} gap={raw_gap:.2f}s",
                         })
+            # --- Rule 2c: Detached unvoiced sibilant/affricate onset stutter (e.g. 'stamp, [sh- 100ms] [130ms sil] ship') ---
+            clean_a_2c = src_clean[idx_a] if idx_a < len(src_clean) else ""
+            clean_b_2c = src_clean[idx_b] if idx_b < len(src_clean) else ""
+            if (
+                raw_gap >= 0.22
+                and sp_a.mean_prob >= 0.60
+                and sp_b.mean_prob >= 0.60
+                and clean_b_2c.startswith(("sh", "ch", "s", "z"))
+                and not clean_a_2c.endswith(("s", "z", "x", "sh", "ch"))
+                and not _already_flagged(float(sp_a.end_sec) + 0.04)
+            ):
+                hop_2c = float(env["hop_sec"])
+                f_rms_2c = env["f_rms"]
+                f_zcr_2c = env["f_zcr"]
+                n_f_2c = int(env["n_frames"])
+                win_f0 = max(0, int(round((float(sp_a.end_sec) - 0.04) / hop_2c)))
+                win_f1 = min(n_f_2c, int(round((float(sp_b.start_sec) - 0.02) / hop_2c)))
+                b2_f0 = max(0, int(round((float(sp_b.start_sec) - 0.05) / hop_2c)))
+                b2_f1 = min(n_f_2c, int(round((float(sp_b.start_sec) + 0.08) / hop_2c)))
+                b2_mask = (f_rms_2c[b2_f0:b2_f1] >= 0.015) & (f_zcr_2c[b2_f0:b2_f1] >= 0.18) if b2_f1 > b2_f0 else np.zeros(0, dtype=bool)
+                if win_f1 > win_f0 + 6 and int(np.sum(b2_mask)) >= 2:
+                    mean_zcr_b2 = float(np.mean(f_zcr_2c[b2_f0:b2_f1][b2_mask]))
+                    k_2c = win_f0
+                    while k_2c < win_f1:
+                        if float(f_rms_2c[k_2c]) >= 0.015 and float(f_zcr_2c[k_2c]) >= 0.18:
+                            bs_2c = k_2c
+                            while k_2c < win_f1 and float(f_rms_2c[k_2c]) >= 0.015 and float(f_zcr_2c[k_2c]) >= 0.16:
+                                k_2c += 1
+                            be_2c = k_2c
+                            sil_start_2c = be_2c
+                            while sil_start_2c < win_f1 and float(f_rms_2c[sil_start_2c]) >= 0.012:
+                                sil_start_2c += 1
+                            burst_dur = (be_2c - bs_2c) * hop_2c
+                            if 0.06 <= burst_dur <= 0.22:
+                                pre_sil_f = 0
+                                p_k = bs_2c - 1
+                                ramp_pre = 0
+                                while p_k >= max(0, win_f0 - 6) and ramp_pre < 3 and float(f_rms_2c[p_k]) >= 0.012:
+                                    p_k -= 1
+                                    ramp_pre += 1
+                                while p_k >= max(0, win_f0 - 6) and float(f_rms_2c[p_k]) < 0.012:
+                                    pre_sil_f += 1
+                                    p_k -= 1
+                                post_sil_f = 0
+                                q_k = sil_start_2c
+                                post_lim = min(n_f_2c, int(round((float(sp_b.start_sec) + 0.05) / hop_2c)))
+                                while q_k < post_lim and float(f_rms_2c[q_k]) < 0.012:
+                                    post_sil_f += 1
+                                    q_k += 1
+                                pre_sil_s = pre_sil_f * hop_2c
+                                post_sil_s = post_sil_f * hop_2c
+                                if pre_sil_s >= 0.04 and post_sil_s >= 0.08:
+                                    t_bs = bs_2c * hop_2c
+                                    t_be = be_2c * hop_2c
+                                    mean_rms_b1 = float(np.mean(f_rms_2c[bs_2c:be_2c]))
+                                    mean_zcr_b1 = float(np.mean(f_zcr_2c[bs_2c:be_2c]))
+                                    pk_b1, _z_b1, hf_b1 = _wave_peak_and_sibilant(env, t_bs, t_be)
+                                    if (
+                                        mean_rms_b1 >= 0.020
+                                        and pk_b1 >= 0.08
+                                        and hf_b1 >= 0.25
+                                        and abs(mean_zcr_b1 - mean_zcr_b2) <= 0.12
+                                    ):
+                                        flagged_times.append(t_bs)
+                                        issues.append({
+                                            "severity": "warning",
+                                            "code": "SUSPECTED_STUTTER",
+                                            "message": (
+                                                f'Nghi vấn vấp âm gió đầu từ "{raw_b}" sau "{raw_a}" '
+                                                f'({burst_dur:.2f}s gió + {post_sil_s:.2f}s lặng) '
+                                                f'— khoảng {_format_ts(t_bs)}. Vui lòng nghe lại.'
+                                            ),
+                                            "words": [clean_b_2c or raw_b.lower()],
+                                            "timeRange": [round(t_bs, 3), round(min(env["duration_sec"], float(sp_b.start_sec) + 0.06), 3)],
+                                            "sourceExcerpt": f"{raw_a}, {raw_b}" if has_punct_mid else f"{raw_a} {raw_b}",
+                                            "asrRawExcerpt": f"{clean_b_2c[:2]}-" if len(clean_b_2c) >= 2 else "",
+                                            "asrNormalizedExcerpt": clean_b_2c,
+                                            "tokenSource": "ctc_aligner",
+                                            "ctcDetected": True,
+                                            "evidence": (
+                                                f"ctc_sibilant_onset_stutter prev='{raw_a}' next='{raw_b}' "
+                                                f"dur={burst_dur:.3f}s pre_sil={pre_sil_s:.3f}s post_sil={post_sil_s:.3f}s "
+                                                f"rms={mean_rms_b1:.3f} pk={pk_b1:.3f} zcr1={mean_zcr_b1:.2f} "
+                                                f"zcr2={mean_zcr_b2:.2f} hf={hf_b1:.2f}"
+                                            ),
+                                        })
+                                        break
+                        else:
+                            k_2c += 1
 
     # --- Rule 3: Missing final `-s` (whisper-immune pure CTC + waveform check) ---
     if not is_cjk_or_thai and lang_short in {"", "en"}:

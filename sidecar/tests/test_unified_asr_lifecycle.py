@@ -95,7 +95,7 @@ class UnifiedAsrLifecycleTests(unittest.TestCase):
             # Must NOT silently load small!
             self.assertIsNone(self.mgr.current_model)
 
-    def test_validate_audio_quality_records_requested_asr_model(self):
+    def test_script_qc_ignores_requested_whisper_model(self):
         from voxlab_sidecar import audio_quality
 
         mock_whisper = MagicMock()
@@ -113,8 +113,8 @@ class UnifiedAsrLifecycleTests(unittest.TestCase):
                         text="Hello world",
                         model_id="large-v3-turbo",
                     )
-                    self.assertEqual(res["asrModelId"], "large-v3-turbo")
-                    self.assertEqual(res["status"], "pass")
+                    self.assertEqual(res["asrModelId"], "mms-300m-1130-forced-aligner")
+                    self.assertEqual(res["status"], "unverified")
 
     def test_resolve_whisper_model_dir_uses_voxlab_data_dir(self):
         import os

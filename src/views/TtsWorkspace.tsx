@@ -1,3 +1,4 @@
+import { MMS_CTC_MODEL_ID } from "../services/ai/aiRuntimeSettings";
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import {
   Wand2,
@@ -316,20 +317,8 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
   const masterBlobUrlRef = useRef<string | null>(null);
   const lastChunksSignatureRef = useRef<string>("");
   const lastPronunciationRulesRef = useRef(getEffectiveRules());
-  const [currentAsrModel, setCurrentAsrModel] = useState<string>(() => loadSubtitleSettings().whisperModel);
+  const currentAsrModel = MMS_CTC_MODEL_ID;
 
-  useEffect(() => {
-    const handleAsrChange = (e: Event) => {
-      const custom = e as CustomEvent<string>;
-      const model = custom.detail || loadSubtitleSettings().whisperModel;
-      setCurrentAsrModel(model);
-      inFlightValidationsRef.current.clear();
-    };
-    if (typeof window !== "undefined") {
-      window.addEventListener("voxlab_asr_model_changed", handleAsrChange);
-      return () => window.removeEventListener("voxlab_asr_model_changed", handleAsrChange);
-    }
-  }, []);
 
   const [asrReadinessPrompt, setAsrReadinessPrompt] = useState<AsrReadinessResult | null>(null);
   const [isAsrPromptOpen, setIsAsrPromptOpen] = useState(false);
@@ -351,7 +340,6 @@ export const TtsWorkspace: React.FC<TtsWorkspaceProps> = ({
 
   const handleSwitchModelAndProceed = async (newModelId: string) => {
     await applyAsrModelSwitch(newModelId);
-    setCurrentAsrModel(newModelId);
     setIsAsrReady(true);
     setIsAsrPromptOpen(false);
     setAsrReadinessPrompt(null);

@@ -52,10 +52,6 @@ import {
 } from "../../services/translation";
 import { SearchableLanguageSelect } from "../../components/common/SearchableLanguageSelect";
 import {
-  queryHardwareProfile,
-  evaluateRecommendedAsrModel,
-} from "../../services/ai/hardwareRecommendation";
-import {
   loadStoredTtsSettings,
   DEFAULT_TTS_SETTINGS,
 } from "../../components/inspector/TtsInspector";
@@ -75,7 +71,6 @@ import { reconcileCloneVoicesWithProfiles } from "../../services/ai/cloneVoiceRe
 import { resolveJobOutputDirectory } from "../../services/batch/outputResolver";
 import {
   resolveBatchModelForVoiceProfile,
-  resolveBatchWhisperModelId,
 } from "../../services/batch/batchModelResolver";
 import { isTauriRuntime } from "../../services/ai/tauriBackend";
 
@@ -183,23 +178,6 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
   const [isDubbingAdvancedOpen, setIsDubbingAdvancedOpen] = useState(false);
   const [isPronunciationModalOpen, setIsPronunciationModalOpen] = useState(false);
   const [pronunciationVersion, setPronunciationVersion] = useState(0);
-  const [recommendedAsrModel, setRecommendedAsrModel] = useState<string>("large-v3-turbo");
-
-  useEffect(() => {
-    let active = true;
-    queryHardwareProfile()
-      .then((profile) => {
-        if (active) {
-          const rec = evaluateRecommendedAsrModel(profile);
-          setRecommendedAsrModel(rec.recommendedModel);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
-
   useEffect(() => {
     let cancelled = false;
     reconcileCloneVoicesWithProfiles(loadAvailableVoices())
@@ -1310,12 +1288,7 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
             const currentTrans: Partial<BatchTranscriptionSnapshot> = configOverrides.transcription || {};
             const baseTrans = job.effectiveConfigSnapshot?.tasks.transcription;
 
-            const rawModel =
-              currentTrans.whisperModel ||
-              baseTrans?.whisperModel ||
-              subSettings.whisperModel ||
-              "large-v3-turbo";
-            const whisperModelVal = resolveBatchWhisperModelId(rawModel);
+            const whisperModelVal = "large-v3-turbo";
             const audioLangVal =
               currentTrans.audioLanguage ||
               baseTrans?.audioLanguage ||
@@ -1368,36 +1341,11 @@ export const PerFileConfigDrawer: React.FC<PerFileConfigDrawerProps> = ({
                     <label className="block text-textSecondary font-medium text-[11px]">
                       {t.transcription.modelLabel}
                     </label>
-                    <select
-                      value={whisperModelVal}
-                      onChange={(e) => updateTranscription({ whisperModel: e.target.value })}
-                      className="w-full bg-surface1 border border-borderDefault rounded-md px-2.5 py-1.5 text-xs text-textPrimary focus:border-accent focus:outline-none cursor-pointer"
-                    >
-                      <option value="large-v3-turbo">
-                        {t.transcription.whisperModelTurbo}
-                        {recommendedAsrModel === "large-v3-turbo"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                      <option value="large-v3">
-                        {t.transcription.whisperModelLarge}
-                        {recommendedAsrModel === "large-v3"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                      <option value="medium">
-                        {t.transcription.whisperModelMedium}
-                        {recommendedAsrModel === "medium"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                      <option value="small">
-                        {t.transcription.whisperModelSmall}
-                        {recommendedAsrModel === "small"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                    </select>
+                    <div className="text-xs text-textPrimary">
+                      Audio / Video · Whisper {whisperModelVal}
+                      <br />
+                      TTS · CTC (MMS-300M)
+                    </div>
                   </div>
 
                   <div className="space-y-1">

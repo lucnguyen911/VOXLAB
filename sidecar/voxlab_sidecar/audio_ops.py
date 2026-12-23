@@ -1980,13 +1980,6 @@ def _enforce_pauses_in_memory(
     """
     import re
     from . import audio_quality as aq
-    from .asr_engine import (
-        AsrLifecycleManager,
-        DEFAULT_TTS_VAD_PARAMETERS,
-        _is_cuda_runtime_error,
-        find_whisper_model_dir,
-        resolve_whisper_model_dir,
-    )
     from .protocol import log
 
     audio_path = require(params, "audioPath", str)
@@ -2038,6 +2031,8 @@ def _enforce_pauses_in_memory(
     used_ctc_only = False
     leading_trimmed_sec = 0.0
     precomputed = params.get("_precomputedAsrWords")
+    if precomputed and not all(w.get("tokenSource") == "ctc_aligner" for w in precomputed):
+        precomputed = None
     detected_words: list[dict[str, Any]] = []
 
     if not (isinstance(precomputed, list) and precomputed):
@@ -2075,7 +2070,7 @@ def _enforce_pauses_in_memory(
                     mgr_model_id = ctc_aligner.MMS_FA_MODEL_ID
                     used_ctc_only = True
         except Exception as ctc_err:
-            log(f"[enforce_punctuation_pauses] CTC alignment fallback to Whisper: {ctc_err}")
+            log(f"[enforce_punctuation_pauses] CTC alignment failed: {ctc_err}")
 
     if len(source_words) < 2 or not has_target_punct:
         if leading_trimmed_sec > 0.0:
@@ -2105,138 +2100,6 @@ def _enforce_pauses_in_memory(
         detected_words = aq.reanchor_asr_word_timestamps(
             [dict(w) for w in precomputed], mono, sr, text=text
         )
-
-    if not detected_words:
-        target_model_dir, canonical_id = resolve_whisper_model_dir(model_id, models_dir)
-        if not target_model_dir:
-            target_model_dir = find_whisper_model_dir(models_dir, model_id)
-        if not target_model_dir:
-            return (
-                {
-                    "shaped": False,
-                    "reason": "asr_unavailable",
-                    "audioPath": audio_path,
-                    "durationSec": orig_dur,
-                    "sampleRate": sr,
-                    "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
-                    "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
-                    "editsCount": 0,
-                },
-                mono,
-                sr,
-                [],
-                None,
-            )
-        active_model_id = canonical_id or active_model_id
-        ctx.check_cancelled()
-        try:
-            mgr = AsrLifecycleManager.get_instance()
-            whisper_model = mgr.get_or_load(model_dir_or_id=target_model_dir, models_dir=models_dir)
-            mgr_model_id = getattr(mgr, "current_model_id", None)
-            qc_hotwords = aq.extract_qc_vocabulary_hotwords(
-                text, language=eff_language, pronunciation_mapping=pron_mapping
-            )
-            kw_extra: dict[str, Any] = {"temperature": 0.0}
-            if qc_hotwords:
-                kw_extra["hotwords"] = qc_hotwords
-            asr_arr = aq._prepare_whisper_16k_audio(mono, sr, whisper_model)
-            asr_src: Any = asr_arr if asr_arr is not None else audio_path
-            try:
-                segs, _ = whisper_model.transcribe(
-                    asr_src,
-                    language=lang_code,
-                    beam_size=5,
-                    word_timestamps=True,
-                    vad_filter=True,
-                    vad_parameters=dict(DEFAULT_TTS_VAD_PARAMETERS),
-                    condition_on_previous_text=False,
-                    **kw_extra,
-                )
-                segs = list(segs)
-            except TypeError:
-                segs, _ = whisper_model.transcribe(
-                    asr_src,
-                    language=lang_code,
-                    beam_size=5,
-                    word_timestamps=True,
-                    vad_filter=True,
-                )
-                segs = list(segs)
-            except Exception as inf_err:
-                if _is_cuda_runtime_error(inf_err):
-                    whisper_model = mgr.get_or_load(
-                        model_dir_or_id=target_model_dir,
-                        models_dir=models_dir,
-                        device="cpu",
-                        compute_type="int8",
-                    )
-                    asr_arr = aq._prepare_whisper_16k_audio(mono, sr, whisper_model)
-                    asr_src = asr_arr if asr_arr is not None else audio_path
-                    segs, _ = whisper_model.transcribe(
-                        asr_src,
-                        language=lang_code,
-                        beam_size=5,
-                        word_timestamps=True,
-                        vad_filter=True,
-                        vad_parameters=dict(DEFAULT_TTS_VAD_PARAMETERS),
-                        condition_on_previous_text=False,
-                    )
-                    segs = list(segs)
-                else:
-                    raise
-
-            for seg in segs:
-                if getattr(seg, "words", None):
-                    for w in seg.words:
-                        detected_words.append({
-                            "word": w.word,
-                            "startSec": round(float(w.start), 3),
-                            "endSec": round(float(w.end), 3),
-                            "probability": round(float(w.probability), 4),
-                            "tokenSource": "primary_asr",
-                        })
-
-            if detected_words:
-                detected_words = aq.recover_degenerate_asr_loops(
-                    audio_path,
-                    detected_words,
-                    orig_dur,
-                    whisper_model,
-                    language=eff_language,
-                    audio_data=mono,
-                    sample_rate=sr,
-                    text=text,
-                )
-                detected_words = aq.reanchor_asr_word_timestamps(detected_words, mono, sr, text=text)
-                detected_words = aq.recover_unaligned_words(
-                    audio_path,
-                    detected_words,
-                    orig_dur,
-                    whisper_model,
-                    language=eff_language,
-                    slice_budget=[2],
-                    audio_data=mono,
-                    sample_rate=sr,
-                    text=text,
-                )
-        except Exception as e:
-            log(f"[enforce_punctuation_pauses] ASR alignment skipped: {e}")
-            return (
-                {
-                    "shaped": False,
-                    "reason": str(e),
-                    "audioPath": audio_path,
-                    "durationSec": orig_dur,
-                    "sampleRate": sr,
-                    "leadingSilenceMs": edge_initial.get("leadingSilenceMs", 0),
-                    "trailingSilenceMs": edge_initial.get("trailingSilenceMs", 0),
-                    "editsCount": 0,
-                },
-                mono,
-                sr,
-                [],
-                None,
-            )
 
     if not detected_words:
         return (

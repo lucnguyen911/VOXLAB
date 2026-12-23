@@ -1,3 +1,4 @@
+import { MMS_CTC_MODEL_ID } from "../ai/aiRuntimeSettings";
 import { ChunkItem, PunctuationPauses } from "../../types/ui";
 import type { LocalAiServices } from "../ai/localAiServices";
 import type { DialogueTimelineEntry } from "../dialogue/masterAssembly";
@@ -83,9 +84,7 @@ function cleanScriptChunkText(text: string): string {
  * 2. Tier 1 (~0.1s, zero extra GPU ASR): When all non-empty chunks already carry `qualityReview.words`
  *    from Post-QC, shifts word timestamps onto the exact Master timeline and runs Python
  *    `optimize_subtitles_v2` (with script orthographic recovery + >= -28/-30 dBFS breath-immune envelope).
- * 3. Tier 2 (Full Master ASR + Optimizer): When Post-QC was skipped or any chunk lacks word timestamps,
- *    runs `ai.generateMasterSubtitles` directly on `masterAudioPath` with `scriptText` recovery —
- *    identical to the Subtitle Tab and Audio-Factory.
+ * 3. Tier 2 aligns the original script to the assembled audio with CTC.
  * 4. Tier 3 (Offline / Unit-Test Fallback): Falls back to `generateSubtitlesFromChunks` bounded by
  *    exact `assembledSegments` offsets so browser/mock tests remain deterministic with zero drift.
  */
@@ -98,7 +97,7 @@ export async function exportUnifiedMasterSubtitlesFromTts(
   const subSettings = loadSubtitleSettings();
   const aspectRatio: SubtitleAspectRatio = options.aspectRatio || subSettings.aspectRatio;
   const maxLines: 1 | 2 = (options.maxLines ?? subSettings.maxLines) === 1 ? 1 : 2;
-  const effectiveAsrModel = options.asrModelId || subSettings.whisperModel;
+  const effectiveAsrModel = MMS_CTC_MODEL_ID;
 
   // Map exact stitched [startSec, endSec, durationSec] onto each chunk when available
   const segByIdx = new Map<number, AssembledSegmentTiming>();
@@ -131,13 +130,13 @@ export async function exportUnifiedMasterSubtitlesFromTts(
 
   if (nonEmptyEntries.length === 0) return [];
 
-  const fullScriptText = nonEmptyEntries.map((e) => e.cleanText).join("\n");
+  const fullScriptText = nonEmptyEntries.map((e) => e.cleanText || e.spokenCleanText).join("\n");
   const ai = options.ai;
   const masterPath = options.masterAudioPath;
 
   // Tier 1: All chunks have Post-QC word timestamps -> instant Python optimize_subtitles_v2
   const allHaveWords = nonEmptyEntries.every(
-    (e) => Array.isArray(e.chunk.qualityReview?.words) && e.chunk.qualityReview!.words!.length > 0
+    (e) => e.chunk.qualityReview?.asrModelId === MMS_CTC_MODEL_ID && Array.isArray(e.chunk.qualityReview.words) && e.chunk.qualityReview!.words!.length > 0
   );
 
   if (
@@ -194,7 +193,7 @@ export async function exportUnifiedMasterSubtitlesFromTts(
         }
       }
 
-      if (globalSegments.length > 0) {
+      if (globalSegments.length === nonEmptyEntries.length) {
         const optRes = await ai.optimizeSubtitlesV2({
           segments: globalSegments,
           aspectRatio,
@@ -218,7 +217,7 @@ export async function exportUnifiedMasterSubtitlesFromTts(
     }
   }
 
-  // Tier 2: Post-QC was off or partial -> full Whisper Master ASR + Audio-Factory Optimizer on Master Audio
+  // Tier 2: Post-QC was off or partial -> align the script with CTC on the master audio
   if (ai && typeof ai.generateMasterSubtitles === "function" && masterPath) {
     try {
       const masterRes = await ai.generateMasterSubtitles({
@@ -300,38 +299,65 @@ export async function exportAlignedDialogueSrt(options: {
         })
       : options.timeline;
 
-  const rawSrt = generateDialogueSrt(syncedTimeline, {
-    aspectRatio: options.aspectRatio,
-    maxLines: options.maxLines,
-  });
-
-  if (!rawSrt || !options.ai || typeof options.ai.alignSubtitleCues !== "function" || !options.masterAudioPath) {
-    return rawSrt;
-  }
-
-  try {
-    const parsedCues = parseSubtitle(rawSrt);
-    if (Array.isArray(parsedCues) && parsedCues.length > 0) {
-      const alignedRes = await options.ai.alignSubtitleCues({
-        cues: parsedCues,
-        audioPath: options.masterAudioPath,
-        minDbThreshold: -28.0,
-        alignEnds: true,
+  const cues: SubtitleCue[] = [];
+  for (const [idx, entry] of syncedTimeline.entries()) {
+    const segment = options.assembledSegments?.length === syncedTimeline.length
+      ? options.assembledSegments[idx]
+      : { ...entry, index: idx };
+    const toMaster = (seconds: number) => roundMs(Math.min(entry.endSec,
+      entry.startSec + Math.max(0, mapChunkLocalTimeToAssembledSegment(seconds, segment))
+    ));
+    const review = entry.qualityReview;
+    const words = review?.asrModelId === MMS_CTC_MODEL_ID ? review.words : undefined;
+    const turn = parseSubtitle(generateDialogueSrt([entry], {
+      aspectRatio: options.aspectRatio,
+      maxLines: options.maxLines,
+    }));
+    // Keep labels and original dialogue text. Match clause boundaries by spoken characters
+    // so punctuation, speaker names and line wrapping never consume a timestamp.
+    const letters = (value: string) => value.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+    const parts = turn.map((cue, i) => letters(i ? cue.text : cue.text.replace(/^\[[^\]]*\]:\s*/, "")));
+    if (words?.length && turn.length && parts.every(Boolean) &&
+        (turn.length === 1 || parts.join("") === words.map(w => letters(w.word)).join(""))) {
+      let wordIndex = 0;
+      let consumed = 0;
+      let target = 0;
+      const timed = turn.map((cue, i) => {
+        const startSec = toMaster(words[wordIndex]?.startSec ?? NaN);
+        target += parts[i].length;
+        while (wordIndex < words.length && (i === turn.length - 1 || consumed < target)) {
+          consumed += letters(words[wordIndex++].word).length;
+        }
+        return { ...cue, startSec, endSec: toMaster(words[wordIndex - 1]?.endSec ?? NaN) };
       });
-      if (alignedRes?.cues && alignedRes.cues.length === parsedCues.length) {
-        return exportToSrt(
-          parsedCues.map((c, idx) => ({
-            index: c.index || idx + 1,
-            text: c.text,
-            startSec: alignedRes.cues[idx].startSec,
-            endSec: alignedRes.cues[idx].endSec,
-          }))
-        );
+      if (timed.every((cue, i) => cue.endSec > cue.startSec && (!i || cue.startSec >= timed[i-1].endSec))) {
+        cues.push(...timed);
+        continue;
       }
     }
-  } catch {
-    // Graceful fallback when sidecar alignment is unavailable
+    if (entry.audioFilePath && entry.text.trim() && options.ai?.generateMasterSubtitles) {
+      try {
+        const aligned = await options.ai.generateMasterSubtitles({
+          audioPath: entry.audioFilePath,
+          scriptText: entry.text,
+          aspectRatio: options.aspectRatio,
+          maxLines: options.maxLines,
+        });
+        const timed = aligned.cues.map((cue, i) => ({
+          index: i + 1,
+          text: i ? cue.text : `[${entry.characterName}]: ${cue.text}`,
+          startSec: toMaster(cue.startSec),
+          endSec: toMaster(cue.endSec),
+        }));
+        if (timed.length && timed.every(cue => cue.endSec > cue.startSec)) {
+          cues.push(...timed);
+          continue;
+        }
+      } catch (error) {
+        console.warn("Dialogue CTC alignment failed", error);
+      }
+    }
+    cues.push(...turn);
   }
-
-  return rawSrt;
+  return exportToSrt(cues.map((cue, idx) => ({ ...cue, index: idx + 1 })));
 }

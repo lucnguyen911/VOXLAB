@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { exportUnifiedMasterSubtitlesFromTts } from "../masterSubtitleExport";
+import { exportAlignedDialogueSrt, exportUnifiedMasterSubtitlesFromTts } from "../masterSubtitleExport";
 import type { ChunkItem } from "../../../types/ui";
 import type { LocalAiServices } from "../../ai/localAiServices";
 
@@ -45,6 +45,7 @@ describe("Master Subtitle Export — In-Chunk Trim & Seam Compaction Sync", () =
         pauseAfterMs: "auto",
         status: "ready",
         qualityReview: {
+          asrModelId: "mms-300m-1130-forced-aligner",
           status: "pass",
           issues: [],
           summary: "OK",
@@ -65,6 +66,7 @@ describe("Master Subtitle Export — In-Chunk Trim & Seam Compaction Sync", () =
         pauseAfterMs: "auto",
         status: "ready",
         qualityReview: {
+          asrModelId: "mms-300m-1130-forced-aligner",
           status: "pass",
           issues: [],
           summary: "OK",
@@ -117,4 +119,24 @@ describe("Master Subtitle Export — In-Chunk Trim & Seam Compaction Sync", () =
     );
     assert.equal(cues.length, 2);
   });
+});
+
+it("reuses CTC dialogue timings with trim, original spelling and speaker labels", async () => {
+  const srt = await exportAlignedDialogueSrt({
+    timeline: [{
+      segmentId: "turn", index: 1, characterName: "Alice", characterId: "a",
+      text: "Tesla 2026.", startSec: 0, endSec: 2, durationSec: 2, pauseAfterSec: 0,
+      qualityReview: {
+        status: "pass", issues: [], summary: "OK", checkedAt: 1,
+        asrModelId: "mms-300m-1130-forced-aligner",
+        words: [
+          { word: "Tesla", startSec: 0.3, endSec: 0.7 },
+          { word: "2026", startSec: 0.8, endSec: 1.5 },
+        ],
+      },
+    }],
+    assembledSegments: [{ index: 0, startSec: 3, endSec: 5, durationSec: 2, leadingTrimSec: 0.1 }],
+  });
+  assert.match(srt, /00:00:03,200 --> 00:00:04,400/);
+  assert.ok(srt.includes("[Alice]: Tesla 2026."));
 });

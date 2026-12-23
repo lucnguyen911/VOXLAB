@@ -4,7 +4,7 @@ import type { AsrReadinessResult } from "../../services/ai/asrReadiness";
 import {
   cancelAiModelInstall,
   installAiModel,
-  normalizeWhisperModelId,
+  MMS_CTC_MODEL_ID,
   onModelInstallProgress,
   type ModelInstallProgressEvent,
 } from "../../services/ai/aiRuntimeSettings";
@@ -27,8 +27,8 @@ export const AsrReadinessModal: React.FC<AsrReadinessModalProps> = ({
   const [progress, setProgress] = useState<ModelInstallProgressEvent | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
 
-  const canonicalId = readiness ? normalizeWhisperModelId(readiness.selectedModel) : "large-v3-turbo";
-  const targetModelFullId = `faster-whisper-${canonicalId}`;
+  const canonicalId = readiness?.selectedModel || MMS_CTC_MODEL_ID;
+  const targetModelFullId = canonicalId === MMS_CTC_MODEL_ID ? canonicalId : `faster-whisper-${canonicalId}`;
 
   useEffect(() => {
     if (!isOpen) {

@@ -333,7 +333,7 @@ class AudioOpsTest(unittest.TestCase):
                     "questionExclamation": 0.50,
                     "colonSemicolon": 0.40,
                 },
-                "_precomputedAsrWords": asr_words,
+                "_precomputedAsrWords": [dict(w, tokenSource="ctc_aligner") for w in asr_words],
             },
             _Ctx(),
         )
@@ -361,7 +361,7 @@ class AudioOpsTest(unittest.TestCase):
         self.assertEqual(audio_quality.detect_skipped_clause_pauses(text, cached_words, shaped_wave, sr), [])
         self.assertEqual(audio_quality.detect_phrase_internal_pauses(text, cached_words, shaped_wave, sr), [])
 
-    def test_enforce_punctuation_pauses_live_asr_path_and_bcp47_locale(self):
+    def test_enforce_punctuation_pauses_ctc_path_and_bcp47_locale(self):
         from types import SimpleNamespace
         from unittest.mock import patch
         from voxlab_sidecar import audio_quality
@@ -383,27 +383,15 @@ class AudioOpsTest(unittest.TestCase):
         wav_path = os.path.join(self.dir, "live_asr_comma.wav")
         sf.write(wav_path, wave, sr, subtype="PCM_16")
 
-        captured_lang: list[str | None] = []
-
-        class _FakeWhisper:
-            def transcribe(self, _path, language=None, **_kwargs):
-                captured_lang.append(language)
-                words = [
-                    SimpleNamespace(word=" Wait,", start=0.05, end=0.30, probability=0.98),
-                    SimpleNamespace(word=" listen", start=0.30, end=0.55, probability=0.98),
-                    SimpleNamespace(word=" closely.", start=0.55, end=0.80, probability=0.98),
-                ]
-                return [SimpleNamespace(words=words)], SimpleNamespace(language="en")
-
-        class _FakeMgr:
-            current_model_id = "faster-whisper-large-v3-turbo"
-
-            def get_or_load(self, **_kwargs):
-                return _FakeWhisper()
-
+        words = [
+            dict(word=word, startSec=start, endSec=start + 0.25, probability=0.98, tokenSource="ctc_aligner")
+            for word, start in zip(["Wait", "listen", "closely"], [0.05, 0.30, 0.55])
+        ]
         with (
-            patch("voxlab_sidecar.asr_engine.resolve_whisper_model_dir", return_value=(self.dir, "large-v3-turbo")),
-            patch("voxlab_sidecar.asr_engine.AsrLifecycleManager.get_instance", return_value=_FakeMgr()),
+            patch("voxlab_sidecar.ctc_aligner.CtcAlignerManager.is_available", return_value=True),
+            patch("voxlab_sidecar.ctc_aligner.align_script_words_for_audio", return_value={"words": words}) as align,
+            patch("voxlab_sidecar.ctc_aligner.trim_leading_nonspeech_with_ctc", return_value=(wave, 0.0)),
+            patch("voxlab_sidecar.asr_engine.AsrLifecycleManager.get_instance") as whisper,
         ):
             res = audio_ops.enforce_punctuation_pauses(
                 "audio.enforce_punctuation_pauses",
@@ -425,9 +413,8 @@ class AudioOpsTest(unittest.TestCase):
             )
 
         self.assertTrue(res["shaped"])
-        self.assertEqual(captured_lang, ["en"])
-        cached = audio_quality.get_cached_primary_asr_words(wav_path, "faster-whisper-large-v3-turbo", "en")
-        self.assertIsNotNone(cached)
+        self.assertEqual(align.call_args_list[0].kwargs["language"].split("-")[0], "en")
+        whisper.assert_not_called()
 
     def test_shape_internal_pauses_maps_mixed_trim_and_insert_timestamps(self):
         sr = 24000

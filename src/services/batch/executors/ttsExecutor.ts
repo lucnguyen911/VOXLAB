@@ -1,3 +1,4 @@
+import { MMS_CTC_MODEL_ID } from "../../ai/aiRuntimeSettings";
 /**
  * TTS Step Executor (TASK-07 / AC-03, AC-04, AC-19)
  *
@@ -35,9 +36,7 @@ import { edgeTtsProvider } from "../../providers/edgeProvider";
 import { googleTranslateTtsProvider } from "../../providers/googleProvider";
 import {
   resolveBatchVoiceTarget,
-  resolveBatchWhisperModelId,
 } from "../batchModelResolver";
-import { loadSubtitleSettings } from "../../subtitle/profiles";
 import { getEffectiveRules } from "../../pronunciation";
 import {
   shapeAndValidateChunkAudioQuality,
@@ -292,12 +291,8 @@ export class TtsExecutor {
       return fail(curPct, `Lỗi tạo giọng đoạn ${Math.min(totalChunks, completedSynth + 1)}/${totalChunks}: ${err.message}`);
     }
 
-    // 4b. Dedicated post-TTS Whisper pause-shaping & quality validation pass (avoids TTS <-> ASR GPU model thrashing)
-    const transSnapshotForQc =
-      job.effectiveConfigSnapshot?.tasks.transcription || job.configOverrides.transcription;
-    const effectiveAsrModel = resolveBatchWhisperModelId(
-      transSnapshotForQc?.whisperModel || loadSubtitleSettings().whisperModel
-    );
+    // 4b. Dedicated post-TTS CTC pause-shaping & quality validation pass (avoids TTS <-> ASR GPU model thrashing)
+    const effectiveAsrModel = MMS_CTC_MODEL_ID;
     let retriesUsed = 0;
     const runFusedShapeAndQc = async (chunk: ChunkItem) => {
       const majorSplit = Boolean(
@@ -328,7 +323,7 @@ export class TtsExecutor {
         await waitIfPaused?.();
         if (isCancelled?.()) return cancelled(65);
       }
-      onProgress?.(68, "Đang hậu kiểm chất lượng giọng đọc bằng Whisper...");
+      onProgress?.(68, "Đang hậu kiểm chất lượng giọng đọc bằng CTC...");
 
       for (let i = 0; i < sortedChunks.length; i++) {
         if (isCancelled?.()) return cancelled(68);
@@ -341,7 +336,7 @@ export class TtsExecutor {
         const qcPct = Math.floor(68 + ((i + 1) / sortedChunks.length) * 6);
         onProgress?.(
           qcPct,
-          `Đang hậu kiểm Whisper: đoạn ${i + 1}/${sortedChunks.length}...`
+          `Đang hậu kiểm CTC: đoạn ${i + 1}/${sortedChunks.length}...`
         );
         if (i + 1 < sortedChunks.length) {
           await waitIfPaused?.();
@@ -453,7 +448,7 @@ export class TtsExecutor {
           });
           if (isCancelled?.()) return cancelled(71);
 
-          // Sub-pass B: Batch validate all flagged chunks in this round via Whisper
+          // Sub-pass B: Batch validate all flagged chunks in this round via CTC
           onProgress?.(
             72,
             `Đang hậu kiểm lại ${flaggedChunks.length} đoạn (Lần ${attempt}/${maxAutoRetries})...`

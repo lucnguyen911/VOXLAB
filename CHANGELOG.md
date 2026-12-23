@@ -2,6 +2,12 @@
 
 All notable changes to **VoxLab** are documented in this file.
 
+## [1.1.1] — 2026-12-23
+
+- Hậu kiểm và căn phụ đề TTS, Hội thoại bằng CTC MMS-300M trên cả tab riêng và Hàng loạt. Dùng lại mốc từng từ, giữ lời gốc và tên người nói.
+- Nếu CTC không căn được, VoxLab báo chưa kiểm chứng và dùng thời lượng đoạn để xuất phụ đề. Audio/video chưa có lời dùng Whisper Large-V3-Turbo.
+- Hạ ngưỡng nghỉ trước to, for, from, into, onto xuống 0,40 giây ở tốc độ chuẩn. Bổ sung phát hiện vấp âm đầu sau dấu phẩy.
+
 ## [1.1.0] — 2026-12-20
 
 ### Added

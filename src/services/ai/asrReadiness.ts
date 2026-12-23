@@ -1,4 +1,4 @@
-import { normalizeWhisperModelId, scanAiModels, syncAsrModelToAiRuntime } from "./aiRuntimeSettings";
+import { MMS_CTC_MODEL_ID, normalizeWhisperModelId, scanAiModels, syncAsrModelToAiRuntime } from "./aiRuntimeSettings";
 import { loadSubtitleSettings, saveSubtitleSettings } from "../subtitle/profiles";
 import { getSharedAiServices } from "../batch/batchRuntime";
 import type { LocalAiServices } from "./localAiServices";
@@ -22,6 +22,7 @@ export interface AsrReadinessResult {
 }
 
 export function getFriendlyAsrName(rawId?: string | null): string {
+  if (rawId === MMS_CTC_MODEL_ID) return "CTC MMS-300M";
   const norm = normalizeWhisperModelId(rawId);
   switch (norm) {
     case "large-v3-turbo":
@@ -51,7 +52,8 @@ export async function checkAsrReadiness(
   customAi?: LocalAiServices | null
 ): Promise<AsrReadinessResult> {
   const effectiveModel = targetModel || loadSubtitleSettings().whisperModel || "large-v3-turbo";
-  const canonical = normalizeWhisperModelId(effectiveModel);
+  const ctc = effectiveModel === MMS_CTC_MODEL_ID;
+  const canonical = ctc ? MMS_CTC_MODEL_ID : normalizeWhisperModelId(effectiveModel);
   const displayName = getFriendlyAsrName(canonical);
 
   // In test / headless mock environment where Tauri is not present
@@ -61,12 +63,12 @@ export async function checkAsrReadiness(
   if (isTauriEnv) {
     try {
       const rawList = await scanAiModels();
-      const asrOnly = rawList.filter((m) => m.kind === "asr" || m.engine === "faster-whisper");
+      const asrOnly = rawList.filter((m) => ctc ? m.id === MMS_CTC_MODEL_ID : m.kind === "asr" || m.engine === "faster-whisper");
       scannedModels = asrOnly.map((m) => {
-        const id = normalizeWhisperModelId(m.id);
+        const id = ctc ? m.id : normalizeWhisperModelId(m.id);
         return {
           id,
-          fullId: m.id.startsWith("faster-whisper-") ? m.id : `faster-whisper-${m.id}`,
+          fullId: ctc || m.id.startsWith("faster-whisper-") ? m.id : `faster-whisper-${m.id}`,
           displayName: (m.displayName || getFriendlyAsrName(id)).replace(/\s*\(faster-whisper\)/i, ""),
           installed: Boolean(m.installed),
           missingFiles: m.missingFiles,
@@ -81,7 +83,7 @@ export async function checkAsrReadiness(
   const installedModels = scannedModels.filter((m) => m.installed);
 
   // If in desktop Tauri environment and model scan was performed
-  if (isTauriEnv && scannedModels.length > 0) {
+  if (isTauriEnv && (ctc || scannedModels.length > 0)) {
     const isTargetInstalled = installedModels.some((m) => m.id === canonical);
     if (!isTargetInstalled) {
       return {
@@ -89,7 +91,7 @@ export async function checkAsrReadiness(
         selectedModel: canonical,
         selectedModelDisplayName: displayName,
         code: "MODEL_NOT_FOUND",
-        reason: `Mô hình nhận dạng giọng nói '${displayName}' chưa được cài đặt hoặc thiếu model.bin trong thư mục lưu trữ.`,
+        reason: `Mô hình nhận dạng giọng nói '${displayName}' chưa được cài đặt hoặc thiếu tệp mô hình trong thư mục lưu trữ.`,
         installedModels,
       };
     }
@@ -135,6 +137,7 @@ export async function checkAsrReadiness(
  * Synchronizes with Subtitle settings and ai_runtime.json.
  */
 export async function applyAsrModelSwitch(targetModelId: string): Promise<void> {
+  if (targetModelId === MMS_CTC_MODEL_ID) return;
   const canonical = normalizeWhisperModelId(targetModelId);
   saveSubtitleSettings({ whisperModel: canonical });
   await syncAsrModelToAiRuntime(canonical);

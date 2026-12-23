@@ -99,6 +99,15 @@ export class RecordingAiBackend implements AiBackend {
           }),
         };
       }
+      case "subtitle.generate_srt":
+        return {
+          language: this.opts.asrLanguage ?? "en",
+          cues: (this.opts.asrSegments ?? []).map((segment, index) => ({
+            ...segment,
+            index: index + 1,
+            text: segment.text.trim(),
+          })),
+        };
       case "asr.transcribe":
         return {
           language: this.opts.asrLanguage ?? "en",

@@ -68,8 +68,8 @@ describe("Batch Model & Voice Synchronization Suite (All 5 Tasks)", () => {
     }
   });
 
-  it("resolves short Whisper model IDs to faster-whisper-<id> in custom modelsDir and forwards modelsDir to asr.load", async () => {
-    for (const [rawId, expectedCanonical, expectedFolder] of [
+  it("uses Turbo for media even when a saved job requests another model", async () => {
+    for (const [rawId, expectedCanonical] of [
       ["large-v3-turbo", "large-v3-turbo", "faster-whisper-large-v3-turbo"],
       ["large-v3", "large-v3", "faster-whisper-large-v3"],
       ["medium", "medium", "faster-whisper-medium"],
@@ -104,11 +104,10 @@ describe("Batch Model & Voice Synchronization Suite (All 5 Tasks)", () => {
       });
       assert.equal(res.status, "completed");
 
-      const loadCall = backend.calls.find((c) => c.method === "asr.load");
-      assert.ok(loadCall, "asr.load must be called");
-      assert.equal(loadCall.params.modelDir, `F:/Model AI Local/${expectedFolder}`);
-      assert.equal(loadCall.params.modelsDir, "F:/Model AI Local");
-      assert.equal(loadCall.params.modelId, expectedCanonical);
+      const request = backend.calls.find(c => c.method === "subtitle.generate_srt");
+      assert.ok(request);
+      assert.equal(request.params.modelsDir, "F:/Model AI Local");
+      assert.equal(request.params.modelId, "large-v3-turbo");
     }
   });
 

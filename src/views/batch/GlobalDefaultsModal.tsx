@@ -52,15 +52,10 @@ import {
   TranslationStyle,
 } from "../../services/translation";
 import { SearchableLanguageSelect } from "../../components/common/SearchableLanguageSelect";
-import {
-  queryHardwareProfile,
-  evaluateRecommendedAsrModel,
-} from "../../services/ai/hardwareRecommendation";
 import { syncAsrModelToAiRuntime } from "../../services/ai/aiRuntimeSettings";
 import { reloadAiRuntimeSettings, getDefaultBatchOutputDir } from "../../services/batch/batchRuntime";
 import {
   resolveBatchModelForVoiceProfile,
-  resolveBatchWhisperModelId,
 } from "../../services/batch/batchModelResolver";
 import { hydrateBatchGlobalDefaultsFromWorkspaces } from "../../services/batch/batchWorkspaceSync";
 import {
@@ -234,23 +229,6 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
   const [isDubbingAdvancedOpen, setIsDubbingAdvancedOpen] = useState(false);
   const [isPronunciationModalOpen, setIsPronunciationModalOpen] = useState(false);
   const [pronunciationVersion, setPronunciationVersion] = useState(0);
-  const [recommendedAsrModel, setRecommendedAsrModel] = useState<string>("large-v3-turbo");
-
-  useEffect(() => {
-    let active = true;
-    queryHardwareProfile()
-      .then((profile) => {
-        if (active) {
-          const rec = evaluateRecommendedAsrModel(profile);
-          setRecommendedAsrModel(rec.recommendedModel);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
-
   useEffect(() => {
     let cancelled = false;
     reconcileCloneVoicesWithProfiles(loadAvailableVoices())
@@ -1393,7 +1371,7 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
               outputFormat: (localOutput.outputSubtitleFormat || "srt") as "srt" | "vtt",
             };
 
-            const whisperModelVal = resolveBatchWhisperModelId(currentTrans.whisperModel);
+            const whisperModelVal = "large-v3-turbo";
             const audioLangVal = currentTrans.audioLanguage || "auto";
             const speechSpeedVal = currentTrans.speechSpeed ?? 1.0;
             const aspectRatioVal: SubtitleAspectRatio = currentTrans.aspectRatio || subSettings.aspectRatio || "16:9";
@@ -1441,36 +1419,11 @@ export const GlobalDefaultsModal: React.FC<GlobalDefaultsModalProps> = ({
                     <label className="block text-textSecondary font-medium text-[11px]">
                       {t.transcription.modelLabel}
                     </label>
-                    <select
-                      value={whisperModelVal}
-                      onChange={(e) => updateTranscription({ whisperModel: e.target.value })}
-                      className="w-full bg-surface1 border border-borderDefault rounded-md px-2.5 py-1.5 text-xs text-textPrimary focus:border-accent focus:outline-none cursor-pointer"
-                    >
-                      <option value="large-v3-turbo">
-                        {t.transcription.whisperModelTurbo}
-                        {recommendedAsrModel === "large-v3-turbo"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                      <option value="large-v3">
-                        {t.transcription.whisperModelLarge}
-                        {recommendedAsrModel === "large-v3"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                      <option value="medium">
-                        {t.transcription.whisperModelMedium}
-                        {recommendedAsrModel === "medium"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                      <option value="small">
-                        {t.transcription.whisperModelSmall}
-                        {recommendedAsrModel === "small"
-                          ? ` · (${t.transcription.recommendedBadge})`
-                          : ""}
-                      </option>
-                    </select>
+                    <div className="text-xs text-textPrimary">
+                      Audio / Video · Whisper {whisperModelVal}
+                      <br />
+                      TTS · CTC (MMS-300M)
+                    </div>
                   </div>
 
                   <div className="space-y-1">

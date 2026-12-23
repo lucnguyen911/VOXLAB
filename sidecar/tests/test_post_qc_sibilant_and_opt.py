@@ -218,7 +218,7 @@ class TestLegacyPauseSkipMetricAndCalibration(unittest.TestCase):
         )
         self.assertEqual(iss_skipped, [])
 
-    def test_validate_audio_quality_reports_accurate_broken_word_secondary_calls(self):
+    def test_unavailable_ctc_never_loads_whisper(self):
         sr = 24000
         dur = 2.2
         t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
@@ -232,47 +232,15 @@ class TestLegacyPauseSkipMetricAndCalibration(unittest.TestCase):
             wav_path = os.path.join(tmpdir, "sample.wav")
             sf.write(wav_path, w, sr, subtype="PCM_16")
 
-            fake_asr = [
-                {"word": "because", "startSec": 0.10, "endSec": 0.45, "probability": 0.99},
-                {"word": "SpaceX", "startSec": 0.55, "endSec": 1.35, "probability": 0.96},
-                {"word": "works.", "startSec": 1.45, "endSec": 1.75, "probability": 0.99},
-            ]
-
-            def fake_broken(*args, **kwargs):
-                b = kwargs.get("slice_budget")
-                if b is not None:
-                    b[0] -= 2
-                return []
-
-            fake_seg = SimpleNamespace(
-                words=[
-                    SimpleNamespace(word=x["word"], start=x["startSec"], end=x["endSec"], probability=x["probability"])
-                    for x in fake_asr
-                ],
-                text="because SpaceX works.",
-            )
-            fake_model = SimpleNamespace(transcribe=lambda *a, **kw: ([fake_seg], SimpleNamespace(language="en", language_probability=0.99)))
-
-            from voxlab_sidecar import asr_engine
-
-            fake_mgr = SimpleNamespace(current_model_id="large-v3-turbo")
             with (
-                patch.object(asr_engine, "resolve_whisper_model_dir", return_value=("C:/mock/whisper", "large-v3-turbo")),
-                patch.object(asr_engine, "get_shared_whisper_model", return_value=fake_model),
-                patch.object(asr_engine.AsrLifecycleManager, "get_instance", return_value=fake_mgr),
-                patch.object(audio_quality, "get_cached_primary_asr_words", return_value=None),
-                patch.object(audio_quality, "cache_primary_asr_words"),
-                patch.object(audio_quality, "detect_acoustic_stutter", return_value=[]),
-                patch.object(audio_quality, "verify_whisper_smoothed_stutters", return_value=[]),
-                patch.object(audio_quality, "detect_broken_word_pauses", side_effect=fake_broken),
+                patch.object(audio_quality, "_validate_quality_ctc_only", return_value=None),
+                patch("voxlab_sidecar.asr_engine.get_shared_whisper_model") as load_whisper,
             ):
                 res = audio_quality.validate_audio_quality(
-                    audio_path=wav_path,
-                    text="because SpaceX works.",
-                    language="en",
+                    audio_path=wav_path, text="because SpaceX works.", language="en"
                 )
-            self.assertEqual(res["metrics"]["secondaryWhisperCalls"], 2)
-            self.assertEqual(res["metrics"]["timingMs"]["envelopeMs"], 0.0)
+            self.assertEqual(res["status"], "unverified")
+            load_whisper.assert_not_called()
 
     def test_omnivoice_calibrates_short_5_word_english_clause_and_skips_too_short(self):
         sr = 24000

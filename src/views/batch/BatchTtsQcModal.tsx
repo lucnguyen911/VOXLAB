@@ -1,3 +1,4 @@
+import { MMS_CTC_MODEL_ID } from "../../services/ai/aiRuntimeSettings";
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import {
   X,
@@ -256,9 +257,7 @@ export const BatchTtsQcModal: React.FC<BatchTtsQcModalProps> = ({
     message: string;
   } | null>(null);
 
-  const [currentAsrModel, setCurrentAsrModel] = useState<string>(
-    () => loadSubtitleSettings().whisperModel
-  );
+  const currentAsrModel = MMS_CTC_MODEL_ID;
   const [isAsrReady, setIsAsrReady] = useState<boolean>(true);
   const [isBatchQueueIdle, setIsBatchQueueIdle] = useState<boolean>(
     () => BatchOrchestrator.getInstance().getQueueStatus() === "idle"
@@ -279,18 +278,6 @@ export const BatchTtsQcModal: React.FC<BatchTtsQcModalProps> = ({
   const [activeTrack, setActiveTrack] = useState<ActiveAudioTrack | null>(null);
   const [isPlayingTrack, setIsPlayingTrack] = useState(false);
 
-  useEffect(() => {
-    const handleAsrChange = (e: Event) => {
-      const custom = e as CustomEvent<string>;
-      const model = custom.detail || loadSubtitleSettings().whisperModel;
-      setCurrentAsrModel(model);
-      inFlightValidationsRef.current.clear();
-    };
-    if (typeof window !== "undefined") {
-      window.addEventListener("voxlab_asr_model_changed", handleAsrChange);
-      return () => window.removeEventListener("voxlab_asr_model_changed", handleAsrChange);
-    }
-  }, []);
 
   useEffect(() => {
     if (!isOpen) return;

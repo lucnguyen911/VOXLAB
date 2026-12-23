@@ -47,8 +47,6 @@ import {
 } from "../services/fileDropHelper";
 import { SearchableLanguageSelect } from "../components/common/SearchableLanguageSelect";
 import {
-  queryHardwareProfile,
-  evaluateRecommendedAsrModel,
 } from "../services/ai/hardwareRecommendation";
 import {
   getSharedAiServices,
@@ -246,25 +244,9 @@ export const TranscriptionWorkspace: React.FC<TranscriptionWorkspaceProps> = ({
 
   // Subtitle Configuration & Optimization State
   const [subtitleSettings, setSubtitleSettings] = useState<SubtitleSettings>(() => loadSubtitleSettings());
-  const [recommendedModel, setRecommendedModel] = useState<string>("large-v3-turbo");
   const [invalidationNotice, setInvalidationNotice] = useState<string>("");
   const cachedTranscriptRef = useRef<string>(DEFAULT_TRANSCRIPT_TEXT);
   const cachedAudioPathRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    queryHardwareProfile()
-      .then((profile) => {
-        if (active) {
-          const rec = evaluateRecommendedAsrModel(profile);
-          setRecommendedModel(rec.recommendedModel);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // Invalidation Rule for Group 1: Nhận diện
   const handleUpdateRecognition = (updates: Partial<SubtitleSettings>) => {
@@ -301,7 +283,7 @@ export const TranscriptionWorkspace: React.FC<TranscriptionWorkspaceProps> = ({
               language: updated.audioLanguage,
               aspectRatio: updated.aspectRatio,
               maxLines: updated.maxLines,
-              asrModelId: updated.whisperModel,
+              asrModelId: "large-v3-turbo",
               speechSpeed: updated.speechSpeed,
             });
             if (res?.cues?.length) {
@@ -816,7 +798,7 @@ export const TranscriptionWorkspace: React.FC<TranscriptionWorkspaceProps> = ({
     // In Tauri desktop runtime with a real media file, run the Sidecar YouTube Cinematic ASR + Optimizer pipeline
     if (isTauriRuntime()) {
       try {
-        await syncAsrModelToAiRuntime(subtitleSettings.whisperModel);
+        await syncAsrModelToAiRuntime("large-v3-turbo");
         await reloadAiRuntimeSettings();
         const ai = await getSharedAiServices();
         if (!ai?.generateMasterSubtitles) {
@@ -870,7 +852,7 @@ export const TranscriptionWorkspace: React.FC<TranscriptionWorkspaceProps> = ({
             language: subtitleSettings.audioLanguage,
             aspectRatio: subtitleSettings.aspectRatio,
             maxLines: subtitleSettings.maxLines,
-            asrModelId: subtitleSettings.whisperModel,
+            asrModelId: "large-v3-turbo",
             speechSpeed: subtitleSettings.speechSpeed,
           },
           (percent) => {
@@ -1127,7 +1109,7 @@ export const TranscriptionWorkspace: React.FC<TranscriptionWorkspaceProps> = ({
                 label:
                   ext === "txt"
                     ? "Văn bản bóc băng (.TXT)"
-                    : `Phụ đề trích xuất (${subtitleSettings.whisperModel})`,
+                    : `Phụ đề trích xuất (large-v3-turbo)`,
                 subtitleContent: content,
                 isTimelineSynced: ext !== "txt",
               },
@@ -1316,7 +1298,7 @@ export const TranscriptionWorkspace: React.FC<TranscriptionWorkspaceProps> = ({
                     {isPaused ? "Đã tạm dừng nhận diện" : t.transcription.processingTitle}
                   </h3>
                   <p className="text-xs text-textMuted">
-                    {t.transcription.speechRecognition} ({subtitleSettings.whisperModel})
+                    {t.transcription.speechRecognition} ({"large-v3-turbo"})
                   </p>
                 </div>
 
@@ -1696,32 +1678,7 @@ export const TranscriptionWorkspace: React.FC<TranscriptionWorkspaceProps> = ({
                 <label className="block text-textSecondary font-medium text-[11px]">
                   {t.transcription.modelLabel}
                 </label>
-                <select
-                  value={
-                    subtitleSettings.whisperModel === "auto"
-                      ? "large-v3-turbo"
-                      : subtitleSettings.whisperModel
-                  }
-                  onChange={(e) => handleUpdateRecognition({ whisperModel: e.target.value })}
-                  className="w-full bg-surface1 border border-borderDefault rounded-md px-2.5 py-1.5 text-xs text-textPrimary focus:border-accent focus:outline-none cursor-pointer"
-                >
-                  <option value="large-v3-turbo">
-                    {t.transcription.whisperModelTurbo}
-                    {recommendedModel === "large-v3-turbo" ? ` · (${t.transcription.recommendedBadge})` : ""}
-                  </option>
-                  <option value="large-v3">
-                    {t.transcription.whisperModelLarge}
-                    {recommendedModel === "large-v3" ? ` · (${t.transcription.recommendedBadge})` : ""}
-                  </option>
-                  <option value="medium">
-                    {t.transcription.whisperModelMedium}
-                    {recommendedModel === "medium" ? ` · (${t.transcription.recommendedBadge})` : ""}
-                  </option>
-                  <option value="small">
-                    {t.transcription.whisperModelSmall}
-                    {recommendedModel === "small" ? ` · (${t.transcription.recommendedBadge})` : ""}
-                  </option>
-                </select>
+                <div className="text-xs text-textPrimary">{t.transcription.whisperModelTurbo}</div>
               </div>
 
               <div className="space-y-1">
