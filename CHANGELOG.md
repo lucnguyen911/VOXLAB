@@ -2,6 +2,10 @@
 
 All notable changes to **VoxLab** are documented in this file.
 
+## [1.1.2]
+
+- Cảnh báo tiếng xì đầu và cuối đoạn trong hậu kiểm TTS, Hội thoại và Lồng tiếng, kể cả Hàng loạt.
+
 ## [1.1.1] — 2026-12-23
 
 - Hậu kiểm và căn phụ đề TTS, Hội thoại bằng CTC MMS-300M trên cả tab riêng và Hàng loạt. Dùng lại mốc từng từ, giữ lời gốc và tên người nói.

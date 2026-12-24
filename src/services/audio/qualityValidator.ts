@@ -338,6 +338,10 @@ export function getIssueShortLabel(code?: string): string {
   if (!code) return "Cần kiểm tra";
   const normalized = code.toUpperCase();
   switch (normalized) {
+    case "LEADING_NOISE":
+      return "Tiếng xì đầu câu";
+    case "TRAILING_NOISE":
+      return "Tiếng xì cuối câu";
     case "SUSPECTED_STUTTER":
       return "Vấp từ";
     case "REPEATED_WORD":

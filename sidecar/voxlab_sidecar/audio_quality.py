@@ -15281,6 +15281,86 @@ def _validate_quality_ctc_only(
     )
 
 
+def detect_edge_noise(mono: np.ndarray, sr: int, text: str = "") -> list[dict[str, Any]]:
+    """Find detached hiss at the first/last audible frame, even inside a CTC word."""
+    if sr < 8000 or mono.size < sr * 0.35:
+        return []
+    frame = round(sr * 0.01)
+    frames = mono[:mono.size // frame * frame].reshape(-1, frame)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    gate = max(0.0015, min(0.004, float(np.max(np.abs(mono))) * 0.014))
+    active = np.flatnonzero(rms >= gate)
+    if active.size < 15:
+        return []
+
+    # Search from each audible edge. A 60 ms gap separates the candidate
+    # from the utterance. Keep brief dips inside a single burst.
+    ref = float(np.percentile(rms[active], 75))
+    tokens = re.findall(r"[^\W\d_]+", text.lower())
+    issues = []
+    for leading in (True, False):
+        # Limit the search to 500 ms after trimming outer silence.
+        edge_frames = active if leading else active[::-1]
+        distances = np.abs(edge_frames[:51] - edge_frames[0])
+        gaps = np.flatnonzero(np.diff(distances) >= 7)
+        if not gaps.size:
+            continue
+        gap = gaps[0]
+        silence = distances[gap + 1] - distances[gap] - 1
+        start = min(edge_frames[0], edge_frames[gap])
+        end = max(edge_frames[0], edge_frames[gap]) + 1
+        if leading:
+            sibilant = tokens and tokens[0].startswith(("s", "z", "ch", "j", "f", "th", "h"))
+        else:
+            sibilant = tokens and tokens[-1].endswith(("s", "z", "sh", "ch", "ge", "x", "ce", "se", "f", "th"))
+        if not 3 <= end - start <= 20:
+            continue
+        level = rms[start:end]
+        if level.max() < max(gate * 3, ref * 0.12):
+            continue
+        # Overlap the spectral windows so a few ms of padding or a rate
+        # such as 22050 Hz cannot change which peaks dominate the estimate.
+        windows = np.lib.stride_tricks.sliding_window_view(mono[start * frame:end * frame], frame)
+        windows = windows[::frame // 5]
+        window_rms = np.sqrt(np.mean(windows ** 2, axis=1))
+        burst = windows[window_rms >= max(gate, level.max() * 0.2)]
+        if len(burst) < 10:
+            continue
+        power = np.abs(np.fft.rfft(burst * np.hanning(frame), axis=1)) ** 2
+        power /= np.maximum(power.sum(axis=1, keepdims=True), 1e-16)
+        # 10 ms frames give ~100 Hz per bin. A whistle concentrates most
+        # energy in a moving 500 Hz band, unlike normal fricatives.
+        high = np.median(power[:, 18:].sum(axis=1))
+        bands = np.lib.stride_tricks.sliding_window_view(power, 5, axis=1)
+        focus = np.median(bands.sum(axis=2).max(axis=1))
+        peaks_hz = power.argmax(axis=1) * (sr / frame)
+        stable_peak = np.std(peaks_hz) < 220
+        # A short gap can be the closure of /tʃ/ or /dʒ/. Require a
+        # persistent, highly concentrated tone to override that protection.
+        strict = sibilant or silence < 12
+        narrow = high >= 0.98 and stable_peak and focus >= (0.86 if strict else 0.82)
+        # Only accept diffuse hiss with a longer separation and no likely
+        # sibilant at that edge. Speech has much less uniform spectral energy.
+        diffuse = False
+        if not sibilant and silence >= 16 and high >= 0.94 and len(burst) >= 20:
+            spectrum = power[:, 20:80].mean(axis=0)
+            flatness = np.exp(np.mean(np.log(spectrum + 1e-16))) / max(spectrum.mean(), 1e-16)
+            diffuse = flatness >= 0.65
+        if not (narrow or diffuse):
+            continue
+        t0 = round(float(start * frame / sr), 3)
+        t1 = round(float(end * frame / sr), 3)
+        edge = "đầu" if leading else "cuối"
+        issues.append({
+            "severity": "warning",
+            "code": "LEADING_NOISE" if leading else "TRAILING_NOISE",
+            "timeRange": [t0, t1],
+            "message": f"Nghi có tiếng xì {edge} câu tại {format_timestamp(t0)} ({t1 - t0:.2f}s). Vui lòng nghe lại.",
+            "evidence": f"gap={silence * 10}ms high={high:.2f} focus={focus:.2f}",
+        })
+    return issues
+
+
 def validate_audio_quality(
     audio_path: str,
     text: str,
@@ -15352,48 +15432,50 @@ def validate_audio_quality(
             "asrModelId": model_id or "large-v3-turbo",
         }
 
-    # Step 2: Speech Alignment & Prosody Validation
-    if force_skip_whisper:
-        return {
+    from .ctc_aligner import MMS_FA_MODEL_ID
+
+    # Run independently of CTC: forced alignment can absorb a detached
+    # whistle into the first or last word with very high confidence.
+    edge_issues = []
+    if cached_mono is not None:
+        edge_issues = detect_edge_noise(cached_mono, int(info["sampleRate"]), text or "")
+
+    result = None
+    if not force_skip_whisper:
+        result = _validate_quality_ctc_only(
+            audio_path,
+            text,
+            eff_language=eff_language,
+            models_dir=models_dir,
+            speed=eff_speed,
+            dur=dur,
+            info=info,
+            cached_mono=cached_mono,
+            checked_at=checked_at,
+            t_stage0=t_stage0,
+            t_tech_ms=t_tech_ms,
+            pronunciation_mapping=pronunciation_mapping,
+            pronunciation_rules=pronunciation_rules,
+        )
+    if result is None:
+        result = {
             "status": "unverified",
             "issues": [],
             "metrics": default_metrics,
-            "summary": "Chưa kiểm chứng (không sử dụng mô hình ASR cục bộ)",
+            "summary": (
+                "Chưa kiểm chứng (không sử dụng mô hình ASR cục bộ)"
+                if force_skip_whisper else
+                "Chưa kiểm chứng. CTC MMS-300M chưa sẵn sàng hoặc không căn được lời đọc."
+            ),
             "durationSec": dur,
             "sampleRate": info.get("sampleRate", 0),
             "checkedAt": checked_at,
             "audioPath": audio_path,
-            "asrModelId": model_id or "large-v3-turbo",
+            "asrModelId": (model_id or "large-v3-turbo") if force_skip_whisper else MMS_FA_MODEL_ID,
         }
-
-    from .ctc_aligner import MMS_FA_MODEL_ID
-
-    ctc_only_res = _validate_quality_ctc_only(
-        audio_path,
-        text,
-        eff_language=eff_language,
-        models_dir=models_dir,
-        speed=eff_speed,
-        dur=dur,
-        info=info,
-        cached_mono=cached_mono,
-        checked_at=checked_at,
-        t_stage0=t_stage0,
-        t_tech_ms=t_tech_ms,
-        pronunciation_mapping=pronunciation_mapping,
-        pronunciation_rules=pronunciation_rules,
-    )
-    if ctc_only_res is not None:
-        return ctc_only_res
-
-    return {
-        "status": "unverified",
-        "issues": [],
-        "metrics": default_metrics,
-        "summary": "Chưa kiểm chứng. CTC MMS-300M chưa sẵn sàng hoặc không căn được lời đọc.",
-        "durationSec": dur,
-        "sampleRate": info.get("sampleRate", 0),
-        "checkedAt": checked_at,
-        "audioPath": audio_path,
-        "asrModelId": MMS_FA_MODEL_ID,
-    }
+    if edge_issues:
+        result["issues"].extend(edge_issues)
+        result["issues"].sort(key=lambda issue: (issue.get("timeRange") or [0])[0])
+        if result["status"] in ("pass", "unverified"):
+            result.update(status="warning", summary=edge_issues[0]["message"])
+    return result

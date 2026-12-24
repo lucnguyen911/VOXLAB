@@ -595,6 +595,8 @@ describe("Audio Quality Validator Tests", () => {
   it("V15: getIssueShortLabel maps all quality error and warning codes to ultra-short categories", () => {
     // 5 core groups
     assert.equal(getIssueShortLabel("SUSPECTED_STUTTER"), "Vấp từ");
+    assert.equal(getIssueShortLabel("LEADING_NOISE"), "Tiếng xì đầu câu");
+    assert.equal(getIssueShortLabel("TRAILING_NOISE"), "Tiếng xì cuối câu");
     assert.equal(getIssueShortLabel("REPEATED_WORD"), "Lặp từ");
     assert.equal(getIssueShortLabel("REPEATED_WORDS"), "Lặp từ");
     assert.equal(getIssueShortLabel("MISSING_WORD"), "Thiếu từ");

@@ -27,6 +27,42 @@ class AudioQualityTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="voxlab-quality-")
 
+    def test_edge_whistles_are_reported_even_without_ctc(self):
+        for sr in (16000, 24000, 48000):
+            with self.subTest(sr=sr):
+                # Match the 130 ms detached tone and 80 ms gap in 001.wav.
+                t = np.arange(round(sr * 0.13)) / sr
+                whistle = 0.07 * np.sin(2 * np.pi * (2650 * t - 900 * t**2))
+                speech = 0.2 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)
+                gap = np.zeros(round(sr * 0.08))
+                pad = np.zeros(sr)
+                wave = np.concatenate([pad, whistle, gap, speech, gap, whistle, pad])
+                path = os.path.join(self.dir, "edge.wav")
+                sf.write(path, wave, sr)
+                result = audio_quality.validate_audio_quality(path, "Some usage.", force_skip_whisper=True)
+                self.assertEqual(result["status"], "warning")
+                self.assertEqual(
+                    [(i["code"], i["timeRange"]) for i in result["issues"]],
+                    [("LEADING_NOISE", [1.0, 1.13]), ("TRAILING_NOISE", [2.29, 2.42])],
+                )
+
+    def test_short_closure_and_broad_fricatives_are_preserved(self):
+        sr = 24000
+        speech = 0.2 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)
+        t = np.arange(2400) / sr
+        tone = 0.07 * np.sin(2 * np.pi * 2600 * t)
+        contiguous = np.concatenate([tone, np.zeros(960), speech, np.zeros(960), tone])
+        self.assertEqual(audio_quality.detect_edge_noise(contiguous, sr, "Change."), [])
+        rng = np.random.default_rng(42)
+        spectrum = np.fft.rfft(rng.standard_normal(t.size))
+        spectrum[:200] = 0
+        hiss = 0.05 * np.fft.irfft(spectrum)
+        detached = np.concatenate([hiss, np.zeros(4800), speech, np.zeros(4800), hiss])
+        for text in ("Six weeks.", "Change.", "Such usage.", "Fresh fish.", "Zero tax."):
+            self.assertEqual(audio_quality.detect_edge_noise(detached, sr, text), [], text)
+        issues = audio_quality.detect_edge_noise(detached, sr, "One day.")
+        self.assertEqual([i["code"] for i in issues], ["LEADING_NOISE", "TRAILING_NOISE"])
+
     def test_tesla_internal_pause_detected_even_when_asr_word_matches(self):
         """A clear mid-word silent break (Te ... sla) must not be silently PASS."""
         sr = 16000
